@@ -14,14 +14,14 @@
 
 /* Remove task card hover/background styling - let suggestion item handle it */
 .task-selector-with-create-modal .task-card {
-    background: transparent !important;
-    box-shadow: none !important;
+    background: transparent;
+    box-shadow: none;
     padding: var(--tn-spacing-sm) 0;
     margin: 0;
 }
 
 .task-selector-with-create-modal .task-card:hover {
-    background: transparent !important;
+    background: transparent;
 }
 
 /* Hide context menu icon in modal suggestions */
@@ -47,6 +47,22 @@
     border-top: 1px solid var(--background-modifier-border);
     margin-top: auto;
     min-height: 60px;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+}
+
+.task-selector-create-footer:hover,
+.task-selector-create-footer:focus-visible {
+    background: var(--background-modifier-hover);
+}
+
+.task-selector-create-footer:focus-visible {
+    outline: 2px solid var(--background-modifier-border-focus);
+    outline-offset: -2px;
+}
+
+.task-selector-create-footer:active {
+    background: var(--background-modifier-active-hover);
 }
 
 .task-selector-create-footer__icon {

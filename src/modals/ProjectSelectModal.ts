@@ -11,6 +11,11 @@ import { ProjectMetadataResolver, ProjectEntry } from "../utils/projectMetadataR
 import { parseDisplayFieldsRow } from "../utils/projectAutosuggestDisplayFieldsParser";
 import { getProjectPropertyFilter, matchesProjectProperty } from "../utils/projectFilterUtils";
 import { FilterUtils } from "../utils/FilterUtils";
+import { collectCacheTags } from "../utils/tagExtraction";
+import { getActiveFolderPath, isPathInIncludedFolders } from "../suggest/FileSuggestHelper";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Modals/ProjectSelectModal" });
 
 /**
  * Modal for selecting project notes using fuzzy search
@@ -46,6 +51,7 @@ export class ProjectSelectModal extends FuzzySuggestModal<TAbstractFile> {
 		const requiredTags = this.plugin.settings?.projectAutosuggest?.requiredTags ?? [];
 		const includeFolders = this.plugin.settings?.projectAutosuggest?.includeFolders ?? [];
 		const propertyFilter = getProjectPropertyFilter(this.plugin.settings?.projectAutosuggest);
+		const activeFolder = getActiveFolderPath(this.plugin);
 
 		// Apply filtering if any filters are configured
 		if (requiredTags.length === 0 && includeFolders.length === 0 && !propertyFilter.enabled) {
@@ -59,28 +65,15 @@ export class ProjectSelectModal extends FuzzySuggestModal<TAbstractFile> {
 
 			// Apply tag filtering - use FilterUtils for consistent hierarchical tag matching
 			if (requiredTags.length > 0) {
-				// Get tags from both native tag detection and frontmatter
-				const nativeTags = cache?.tags?.map((t) => t.tag.replace("#", "")) || [];
-				const frontmatterTags = cache?.frontmatter?.tags || [];
-				const allTags = [
-					...nativeTags,
-					...(Array.isArray(frontmatterTags)
-						? frontmatterTags
-						: [frontmatterTags].filter(Boolean)),
-				];
-
 				// Use FilterUtils.matchesTagConditions for hierarchical matching and exclusion support
-				if (!FilterUtils.matchesTagConditions(allTags, requiredTags)) {
+				if (!FilterUtils.matchesTagConditions(collectCacheTags(cache), requiredTags)) {
 					return false; // Skip this file
 				}
 			}
 
 			// Apply folder filtering
 			if (includeFolders.length > 0) {
-				const isInIncludedFolder = includeFolders.some(
-					(folder) => file.path.startsWith(folder) || file.path.startsWith(folder + "/")
-				);
-				if (!isInIncludedFolder) {
+				if (!isPathInIncludedFolders(file.path, includeFolders, activeFolder)) {
 					return false; // Skip this file
 				}
 			}
@@ -112,7 +105,7 @@ export class ProjectSelectModal extends FuzzySuggestModal<TAbstractFile> {
 			try {
 				const tokens = parseDisplayFieldsRow(row);
 				for (const token of tokens) {
-					if ((token as any).searchable && !token.property.startsWith("literal:")) {
+					if (token.searchable && !token.property.startsWith("literal:")) {
 						searchableFields.add(token.property);
 					}
 				}
@@ -213,7 +206,7 @@ export class ProjectSelectModal extends FuzzySuggestModal<TAbstractFile> {
 			const title = typeof mapped.title === "string" ? mapped.title : "";
 			const aliasesFm = parseFrontMatterAliases(frontmatter) || [];
 			const aliases = Array.isArray(aliasesFm)
-				? (aliasesFm.filter((a) => typeof a === "string") as string[])
+				? aliasesFm.filter((a) => typeof a === "string")
 				: [];
 
 			const fileData: ProjectEntry = {
@@ -234,13 +227,21 @@ export class ProjectSelectModal extends FuzzySuggestModal<TAbstractFile> {
 			container.createDiv({ cls: "project-name", text: file.basename });
 
 			// Render configured rows using shared utility
-			const metadataRows = resolver.buildMetadataRows(rowConfigs, fileData, parseDisplayFieldsRow);
+			const metadataRows = resolver.buildMetadataRows(
+				rowConfigs,
+				fileData,
+				parseDisplayFieldsRow
+			);
 			for (const line of metadataRows) {
 				const metaEl = container.createDiv({ cls: "project-meta" });
 				metaEl.textContent = line;
 			}
 		} catch (error) {
-			console.error("Error rendering project suggestion:", error);
+			tasknotesLogger.error("Error rendering project suggestion:", {
+				category: "internal",
+				operation: "rendering-project-suggestion",
+				error: error,
+			});
 			// Fallback to simple display
 			container.createSpan({ cls: "project-name", text: file.basename });
 		}

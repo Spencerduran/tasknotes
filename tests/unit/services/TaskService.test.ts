@@ -41,6 +41,15 @@ jest.mock('../../../src/utils/helpers', () => ({
       default: return undefined;
     }
   }),
+  calculateDefaultDateTime: jest.fn().mockImplementation((option: string, time?: string) => {
+    const dates: Record<string, string> = {
+      today: '2025-01-15',
+      tomorrow: '2025-01-16',
+      'next-week': '2025-01-22'
+    };
+    const date = dates[option];
+    return date && time && time !== 'none' ? `${date}T${time}` : date;
+  }),
   addDTSTARTToRecurrenceRule: jest.fn((task: { recurrence?: string }) => task.recurrence ? `DTSTART:20250110T120000Z;${task.recurrence}` : null),
   updateDTSTARTInRecurrenceRule: jest.fn((rule: string) => rule),
   updateToNextScheduledOccurrence: jest.fn(),
@@ -102,6 +111,21 @@ describe('TaskService', () => {
       expect(taskInfo.path).toMatch(/test-task\.md$/);
       expect(taskInfo.dateCreated).toBe('2025-01-01T12:00:00Z');
       expect(taskInfo.dateModified).toBe('2025-01-01T12:00:00Z');
+    });
+
+    it('should preserve wikilinks in the task title while keeping the filename safe (#1733)', async () => {
+      mockPlugin.settings.storeTitleInFilename = true;
+
+      const { file, taskInfo } = await taskService.createTask({
+        title: 'Buy milk from [[Lidl]]'
+      });
+
+      expect(file.path).toBe('Tasks/buy-milk-from-lidl.md');
+      expect(taskInfo.title).toBe('Buy milk from [[Lidl]]');
+      expect(mockPlugin.app.vault.create).toHaveBeenCalledWith(
+        'Tasks/buy-milk-from-lidl.md',
+        expect.not.stringContaining('title:')
+      );
     });
 
     it('should create a task with all properties', async () => {
@@ -356,6 +380,26 @@ describe('TaskService', () => {
       );
     });
 
+    it('should resolve current note variables in the default task folder for manual creation (#1541)', async () => {
+      mockPlugin.settings.tasksFolder = '{{currentNotePath}}';
+
+      const mockCurrentFile = new TFile('Projects/MyProject/meeting-notes.md');
+      mockCurrentFile.parent = { path: 'Projects/MyProject' } as any;
+      mockPlugin.app.workspace.getActiveFile.mockReturnValue(mockCurrentFile);
+
+      const taskData: TaskCreationData = {
+        title: 'Current folder task',
+        creationContext: 'manual-creation'
+      };
+
+      await taskService.createTask(taskData);
+
+      expect(mockPlugin.app.vault.create).toHaveBeenCalledWith(
+        'Projects/MyProject/current-folder-task.md',
+        expect.stringContaining('title: Current folder task')
+      );
+    });
+
     // Additional test to clarify the expected behavior difference between command types
     it('should still use inlineTaskConvertFolder for inline-conversion context (#1424)', async () => {
       // Configure both folders
@@ -486,6 +530,25 @@ describe('TaskService', () => {
       expect(taskInfo.tags).toEqual(['task', 'custom', 'tags']);
     });
 
+    it('should normalize spaced tags before writing frontmatter (#1962)', async () => {
+      mockPlugin.settings.taskIdentificationMethod = 'tag';
+
+      const obsidian = require('obsidian');
+      const yamlSpy = jest.spyOn(obsidian, 'stringifyYaml');
+
+      const { taskInfo } = await taskService.createTask({
+        title: 'Spaced Tag Task',
+        tags: ['abc xyz', '#multi   word']
+      });
+
+      expect(yamlSpy).toHaveBeenCalled();
+      const fmArg = yamlSpy.mock.calls[0][0] as any;
+      expect(fmArg.tags).toEqual(['task', 'abc-xyz', 'multi-word']);
+      expect(taskInfo.tags).toEqual(['task', 'abc-xyz', 'multi-word']);
+
+      yamlSpy.mockRestore();
+    });
+
     it('should use property-based identification when configured', async () => {
       // Configure property-based identification
       mockPlugin.settings.taskIdentificationMethod = 'property';
@@ -518,6 +581,47 @@ describe('TaskService', () => {
 
       // Should have empty tags array (no task tag added)
       expect(taskInfo.tags).toEqual([]);
+    });
+
+    it('should keep tags as an array when the task identifier property is tags (#1156)', async () => {
+      mockPlugin.settings.taskIdentificationMethod = 'property';
+      mockPlugin.settings.taskPropertyName = 'tags';
+      mockPlugin.settings.taskPropertyValue = 'task';
+
+      const obsidian = require('obsidian');
+      const yamlSpy = jest.spyOn(obsidian, 'stringifyYaml');
+
+      const { taskInfo } = await taskService.createTask({
+        title: 'Tags Property Identifier Task',
+        tags: ['work']
+      });
+
+      expect(yamlSpy).toHaveBeenCalled();
+      const fmArg = yamlSpy.mock.calls[0][0] as any;
+      expect(fmArg.tags).toEqual(['work', 'task']);
+      expect(taskInfo.tags).toEqual(['work', 'task']);
+
+      yamlSpy.mockRestore();
+    });
+
+    it('should write the identifier tag when tags property identification has no custom tags (#1156)', async () => {
+      mockPlugin.settings.taskIdentificationMethod = 'property';
+      mockPlugin.settings.taskPropertyName = 'tags';
+      mockPlugin.settings.taskPropertyValue = 'task';
+
+      const obsidian = require('obsidian');
+      const yamlSpy = jest.spyOn(obsidian, 'stringifyYaml');
+
+      const { taskInfo } = await taskService.createTask({
+        title: 'Tags Property Identifier Only Task'
+      });
+
+      expect(yamlSpy).toHaveBeenCalled();
+      const fmArg = yamlSpy.mock.calls[0][0] as any;
+      expect(fmArg.tags).toEqual(['task']);
+      expect(taskInfo.tags).toEqual(['task']);
+
+      yamlSpy.mockRestore();
     });
 
     it('should handle template processing errors gracefully', async () => {
@@ -829,6 +933,48 @@ describe('TaskService', () => {
       expect(result.tags).not.toContain('archived');
     });
 
+    it('should process task folder template variables when unarchiving a moved task', async () => {
+      const archivedTask = TaskFactory.createTask({
+        title: 'Repro task',
+        path: '_PROJECTS/Demo/tasks/archive/repro.md',
+        archived: true,
+        tags: ['task', 'archived'],
+        projects: ['[[_PROJECTS/Demo/Demo]]']
+      });
+      const archivedFile = new TFile(archivedTask.path);
+      const restoredPath = '_PROJECTS/Demo/tasks/repro.md';
+      const restoredFile = new TFile(restoredPath);
+      let renamed = false;
+
+      mockPlugin.settings.moveArchivedTasks = true;
+      mockPlugin.settings.tasksFolder = '_PROJECTS/{{project}}/tasks';
+      mockPlugin.app.metadataCache.getFirstLinkpathDest = jest.fn().mockImplementation((path: string) => {
+        if (path === '_PROJECTS/Demo/Demo') {
+          return { basename: 'Demo' };
+        }
+        return null;
+      });
+      mockPlugin.app.vault.getAbstractFileByPath.mockImplementation((path: string) => {
+        if (path === archivedTask.path) {
+          return archivedFile;
+        }
+        if (path === restoredPath && renamed) {
+          return restoredFile;
+        }
+        return null;
+      });
+      mockPlugin.app.fileManager.renameFile.mockImplementation(async () => {
+        renamed = true;
+      });
+
+      const result = await taskService.toggleArchive(archivedTask);
+
+      expect(mockPlugin.app.fileManager.renameFile).toHaveBeenCalledWith(archivedFile, restoredPath);
+      expect(result.path).toBe(restoredPath);
+      expect(result.archived).toBe(false);
+      expect(result.tags).not.toContain('archived');
+    });
+
     it('should handle tasks without existing tags', async () => {
       const taskWithoutTags = TaskFactory.createTask({ tags: undefined });
 
@@ -1097,6 +1243,42 @@ describe('TaskService', () => {
       expect(result.tags).toEqual(['task', 'important']);
     });
 
+    it('should preserve tags as an array when updating a task identified by tags property (#1156)', async () => {
+      mockPlugin.settings.taskIdentificationMethod = 'property';
+      mockPlugin.settings.taskPropertyName = 'tags';
+      mockPlugin.settings.taskPropertyValue = 'task';
+
+      const taskWithTags = TaskFactory.createTask({ tags: ['task', 'important'] });
+      let capturedFrontmatter: any = {};
+      mockPlugin.app.fileManager.processFrontMatter.mockImplementation(async (_file, fn) => {
+        capturedFrontmatter = { tags: ['task', 'important'] };
+        fn(capturedFrontmatter);
+      });
+
+      const result = await taskService.updateTask(taskWithTags, { priority: 'high' });
+
+      expect(capturedFrontmatter.tags).toEqual(['task', 'important']);
+      expect(result.tags).toEqual(['task', 'important']);
+    });
+
+    it('should keep the identifier tag when editable tags are cleared in tags property mode (#1156)', async () => {
+      mockPlugin.settings.taskIdentificationMethod = 'property';
+      mockPlugin.settings.taskPropertyName = 'tags';
+      mockPlugin.settings.taskPropertyValue = 'task';
+
+      const taskWithTags = TaskFactory.createTask({ tags: ['task', 'important'] });
+      let capturedFrontmatter: any = {};
+      mockPlugin.app.fileManager.processFrontMatter.mockImplementation(async (_file, fn) => {
+        capturedFrontmatter = { tags: ['task', 'important'] };
+        fn(capturedFrontmatter);
+      });
+
+      const result = await taskService.updateTask(taskWithTags, { tags: [] });
+
+      expect(capturedFrontmatter.tags).toEqual(['task']);
+      expect(result.tags).toEqual(['task']);
+    });
+
     it('should handle cache and event errors gracefully', async () => {
       mockPlugin.cacheManager.updateTaskInfoInCache.mockImplementation(() => {
         throw new Error('Cache error');
@@ -1125,7 +1307,7 @@ describe('TaskService', () => {
     it('should delete a task successfully', async () => {
       await taskService.deleteTask(task);
 
-      expect(mockPlugin.app.vault.delete).toHaveBeenCalledWith(mockFile);
+      expect(mockPlugin.app.fileManager.trashFile).toHaveBeenCalledWith(mockFile);
       expect(mockPlugin.cacheManager.clearCacheEntry).toHaveBeenCalledWith(task.path);
       expect(mockPlugin.emitter.trigger).toHaveBeenCalledWith('task-deleted', {
         path: task.path,
@@ -1141,7 +1323,7 @@ describe('TaskService', () => {
     });
 
     it('should handle vault deletion errors', async () => {
-      mockPlugin.app.vault.delete.mockRejectedValue(new Error('Deletion failed'));
+      mockPlugin.app.fileManager.trashFile.mockRejectedValue(new Error('Deletion failed'));
 
       await expect(taskService.deleteTask(task))
         .rejects.toThrow('Failed to delete task');

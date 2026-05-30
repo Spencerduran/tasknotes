@@ -1,6 +1,9 @@
 import { Notice, type Editor } from "obsidian";
 import type TaskNotesPlugin from "../main";
 import type { TranslatedCommandDefinition } from "./types";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Commands/TaskNotesCommands" });
 
 export function createTaskNotesCommandDefinitions(
 	plugin: TaskNotesPlugin
@@ -112,6 +115,48 @@ export function createTaskNotesCommandDefinitions(
 			},
 		},
 		{
+			id: "quick-actions-task-under-cursor",
+			nameKey: "commands.quickActionsTaskUnderCursor",
+			editorCallback: async (ctx, editor: Editor, view) => {
+				await ctx.openQuickActionsForTaskUnderCursor(editor, view.file);
+			},
+		},
+		{
+			id: "edit-current-task",
+			nameKey: "commands.editCurrentTask",
+			callback: async (ctx) => {
+				await ctx.openTaskEditModalForCurrentTask();
+			},
+		},
+		{
+			id: "cycle-current-task-status",
+			nameKey: "commands.cycleCurrentTaskStatus",
+			callback: async (ctx) => {
+				await ctx.cycleCurrentTaskStatus();
+			},
+		},
+		{
+			id: "cycle-current-task-priority",
+			nameKey: "commands.cycleCurrentTaskPriority",
+			callback: async (ctx) => {
+				await ctx.cycleCurrentTaskPriority();
+			},
+		},
+		{
+			id: "add-project-to-current-task",
+			nameKey: "commands.addProjectToCurrentTask",
+			callback: async (ctx) => {
+				await ctx.addProjectToCurrentTask();
+			},
+		},
+		{
+			id: "add-subtask-to-current-note",
+			nameKey: "commands.addSubtaskToCurrentNote",
+			callback: async (ctx) => {
+				await ctx.addSubtaskToCurrentNote();
+			},
+		},
+		{
 			id: "go-to-today",
 			nameKey: "commands.goToTodayNote",
 			callback: async (ctx) => {
@@ -133,7 +178,7 @@ export function createTaskNotesCommandDefinitions(
 				} else if (state.nextSessionType === "long-break") {
 					await ctx.pomodoroService.startBreak(true);
 				} else {
-					await ctx.pomodoroService.startPomodoro();
+					await ctx.pomodoroService.startPomodoroWithLastSelectedTask();
 				}
 			},
 		},
@@ -169,15 +214,34 @@ export function createTaskNotesCommandDefinitions(
 			callback: async (ctx) => {
 				try {
 					const allTasks = await ctx.cacheManager.getAllTasks();
-					const { CalendarExportService } = await import(
-						"../services/CalendarExportService"
+					const { downloadAllTasksICSFile } = await import(
+						"../ui/calendarExportActions"
 					);
-					CalendarExportService.downloadAllTasksICSFile(
+					downloadAllTasksICSFile(
 						allTasks,
-						ctx.i18n.translate.bind(ctx.i18n)
+						ctx.i18n.translate.bind(ctx.i18n),
+						{
+							useDurationForExport:
+								ctx.settings.icsIntegration.useDurationForExport ?? false,
+							excludeArchived:
+								ctx.settings.icsIntegration.excludeArchivedFromExport ?? false,
+							excludeCompleted:
+								ctx.settings.icsIntegration.excludeCompletedFromExport ?? false,
+							completedStatuses: ctx.statusManager.getCompletedStatuses(),
+							requireDueDate:
+								ctx.settings.icsIntegration.requireDueDateForExport ?? false,
+							requireScheduledDate:
+								ctx.settings.icsIntegration.requireScheduledDateForExport ?? false,
+							includeObsidianLink: true,
+							vaultName: ctx.app.vault.getName(),
+						}
 					);
 				} catch (error) {
-					console.error("Error exporting all tasks as ICS:", error);
+					tasknotesLogger.error("Error exporting all tasks as ICS:", {
+						category: "provider",
+						operation: "exporting-all-tasks-as-ics",
+						error: error,
+					});
 					new Notice(ctx.i18n.translate("notices.exportTasksFailed"));
 				}
 			},
@@ -274,6 +338,20 @@ export function createTaskNotesCommandDefinitions(
 			nameKey: "commands.createOrOpenTask",
 			callback: async (ctx) => {
 				await ctx.openTaskSelectorWithCreate();
+			},
+		},
+		{
+			id: "create-or-open-task-with-time-tracking",
+			nameKey: "commands.createOrOpenTaskWithTracking",
+			callback: async (ctx) => {
+				await ctx.openTaskSelectorWithCreateAndStartTracking();
+			},
+		},
+		{
+			id: "rollover-overdue-scheduled-tasks",
+			nameKey: "commands.rolloverOverdueScheduledTasks",
+			callback: async (ctx) => {
+				await ctx.rolloverOverdueScheduledTasks();
 			},
 		},
 	];

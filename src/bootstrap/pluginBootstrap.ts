@@ -1,7 +1,13 @@
-import { Editor, MarkdownView, Notice, Platform, addIcon } from "obsidian";
+import { MarkdownView, Platform, addIcon } from "obsidian";
 import { EditorView } from "@codemirror/view";
 import type TaskNotesPlugin from "../main";
-import { EVENT_DATA_CHANGED, EVENT_TASK_UPDATED, POMODORO_STATS_VIEW_TYPE, POMODORO_VIEW_TYPE, STATS_VIEW_TYPE, TaskInfo } from "../types";
+import {
+	EVENT_TASK_UPDATED,
+	POMODORO_STATS_VIEW_TYPE,
+	POMODORO_VIEW_TYPE,
+	STATS_VIEW_TYPE,
+	TaskInfo,
+} from "../types";
 import { RequestDeduplicator, PredictivePrefetcher } from "../utils/RequestDeduplicator";
 import { DOMReconciler, UIStateManager } from "../utils/DOMReconciler";
 import { FieldMapper } from "../services/FieldMapper";
@@ -17,8 +23,8 @@ import { ProjectSubtasksService } from "../services/ProjectSubtasksService";
 import { ExpandedProjectsService } from "../services/ExpandedProjectsService";
 import { AutoArchiveService } from "../services/AutoArchiveService";
 import { DragDropManager } from "../utils/DragDropManager";
-import { StatusBarService } from "../services/StatusBarService";
-import { NotificationService } from "../services/NotificationService";
+import { StatusBarService } from "../ui/StatusBarService";
+import { NotificationService } from "../ui/NotificationService";
 import { ViewPerformanceService } from "../services/ViewPerformanceService";
 import { PomodoroView } from "../views/PomodoroView";
 import { PomodoroStatsView } from "../views/PomodoroStatsView";
@@ -43,8 +49,29 @@ import { MicrosoftCalendarService } from "../services/MicrosoftCalendarService";
 import { CalendarProviderRegistry } from "../services/CalendarProvider";
 import { PomodoroService } from "../services/PomodoroService";
 import { AutoExportService } from "../services/AutoExportService";
+import { TaskFileLifecycleReconciliationService } from "../services/TaskFileLifecycleReconciliationService";
+import { TaskNotesAPI } from "../api/TaskNotesAPI";
+import { isCalendarIntegrationDisabledOnMobile } from "../utils/calendarIntegration";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+import { showNotice } from "../ui/notifications";
+import { EVENT_USER_NOTICE, type UserNoticePayload } from "../core/userNotices";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Bootstrap/PluginBootstrap" });
 
 type FileDeletedEventData = { path: string; prevCache?: unknown };
+type FileUpdatedEventData = { path: string; file?: unknown; updatedTask?: TaskInfo };
+
+type EditorWithCodeMirror = {
+	cm?: unknown;
+};
+
+function getCodeMirrorEditor(editor: unknown): unknown {
+	if (!editor || typeof editor !== "object") {
+		return undefined;
+	}
+
+	return (editor as unknown as EditorWithCodeMirror).cm ?? null;
+}
 
 export function registerTaskNotesIcon(): void {
 	addIcon(
@@ -63,7 +90,14 @@ export function registerTaskNotesIcon(): void {
 }
 
 export async function initializeCoreServices(plugin: TaskNotesPlugin): Promise<void> {
-	plugin.fieldMapper = new FieldMapper(plugin.settings.fieldMapping);
+	plugin.api = new TaskNotesAPI(plugin);
+
+	plugin.fieldMapper = new FieldMapper(
+		plugin.settings.fieldMapping,
+		plugin.settings.userFields ?? [],
+		plugin.settings.customStatuses,
+		plugin.settings.customPriorities
+	);
 	plugin.statusManager = new StatusManager(
 		plugin.settings.customStatuses,
 		plugin.settings.defaultTaskStatus
@@ -77,6 +111,11 @@ export async function initializeCoreServices(plugin: TaskNotesPlugin): Promise<v
 
 	plugin.cacheManager = new TaskManager(plugin.app, plugin.settings, plugin.fieldMapper);
 	plugin.emitter = plugin.cacheManager;
+	plugin.registerEvent(
+		plugin.emitter.on(EVENT_USER_NOTICE, (payload: UserNoticePayload) => {
+			showNotice(payload.message, payload.timeout);
+		})
+	);
 
 	plugin.dependencyCache = new DependencyCache(
 		plugin.app,
@@ -119,25 +158,41 @@ export async function initializeCoreServices(plugin: TaskNotesPlugin): Promise<v
 }
 
 export function registerRibbonIcons(plugin: TaskNotesPlugin): void {
-	plugin.addRibbonIcon("calendar-days", plugin.i18n.translate("commands.openCalendarView"), async () => {
-		await plugin.activateCalendarView();
-	});
+	plugin.addRibbonIcon(
+		"calendar-days",
+		plugin.i18n.translate("commands.openCalendarView"),
+		async () => {
+			await plugin.activateCalendarView();
+		}
+	);
 
-	plugin.addRibbonIcon("calendar", plugin.i18n.translate("commands.openAdvancedCalendarView"), async () => {
-		await plugin.openBasesFileForCommand("open-advanced-calendar-view");
-	});
+	plugin.addRibbonIcon(
+		"calendar",
+		plugin.i18n.translate("commands.openAdvancedCalendarView"),
+		async () => {
+			await plugin.openBasesFileForCommand("open-advanced-calendar-view");
+		}
+	);
 
-	plugin.addRibbonIcon("check-square", plugin.i18n.translate("commands.openTasksView"), async () => {
-		await plugin.openBasesFileForCommand("open-tasks-view");
-	});
+	plugin.addRibbonIcon(
+		"check-square",
+		plugin.i18n.translate("commands.openTasksView"),
+		async () => {
+			await plugin.openBasesFileForCommand("open-tasks-view");
+		}
+	);
 
 	plugin.addRibbonIcon("list", plugin.i18n.translate("commands.openAgendaView"), async () => {
 		await plugin.openBasesFileForCommand("open-agenda-view");
 	});
 
-	plugin.addRibbonIcon("columns-3", plugin.i18n.translate("commands.openKanbanView"), async () => {
-		await plugin.openBasesFileForCommand("open-kanban-view");
-	});
+	plugin.addRibbonIcon(
+		"columns-3",
+		plugin.i18n.translate("commands.openKanbanView"),
+		async () => {
+			await plugin.openBasesFileForCommand("open-kanban-view");
+		}
+	);
 
 	plugin.addRibbonIcon("timer", plugin.i18n.translate("commands.openPomodoroView"), async () => {
 		await plugin.activatePomodoroView();
@@ -151,9 +206,13 @@ export function registerRibbonIcons(plugin: TaskNotesPlugin): void {
 		}
 	);
 
-	plugin.addRibbonIcon("tasknotes-simple", plugin.i18n.translate("commands.createNewTask"), () => {
-		plugin.openTaskCreationModal();
-	});
+	plugin.addRibbonIcon(
+		"tasknotes-simple",
+		plugin.i18n.translate("commands.createNewTask"),
+		() => {
+			plugin.openTaskCreationModal();
+		}
+	);
 }
 
 export function initializeCalendarProviders(plugin: TaskNotesPlugin): void {
@@ -175,7 +234,11 @@ export async function registerBasesIntegration(plugin: TaskNotesPlugin): Promise
 		await registerBasesTaskList(plugin);
 		plugin.basesRegistered = true;
 	} catch (error) {
-		console.debug("[TaskNotes][Bases] Registration failed:", error);
+		tasknotesLogger.debug("[TaskNotes][Bases] Registration failed:", {
+			category: "internal",
+			operation: "registration",
+			error: error,
+		});
 	}
 }
 
@@ -197,10 +260,14 @@ export async function initializeHTTPAPI(plugin: TaskNotesPlugin): Promise<void> 
 		plugin.taskService.setWebhookNotifier(plugin.apiService);
 		plugin.pomodoroService.setWebhookNotifier(plugin.apiService);
 		await plugin.apiService.start();
-		new Notice(`TaskNotes API started on port ${plugin.apiService.getPort()}`);
+		showNotice(`TaskNotes API started on port ${plugin.apiService.getPort()}`);
 	} catch (error) {
-		console.error("Failed to initialize HTTP API:", error);
-		new Notice("Failed to start TaskNotes API server. Check console for details.");
+		tasknotesLogger.error("Failed to initialize HTTP API:", {
+			category: "provider",
+			operation: "initialize-http-api",
+			error: error,
+		});
+		showNotice("Failed to start tasknotes API server. Check console for details.");
 	}
 }
 
@@ -230,7 +297,11 @@ export async function initializeAfterLayoutReady(plugin: TaskNotesPlugin): Promi
 		initializeServicesLazily(plugin);
 		await registerBasesIntegration(plugin);
 	} catch (error) {
-		console.error("Error during post-layout initialization:", error);
+		tasknotesLogger.error("Error during post-layout initialization:", {
+			category: "internal",
+			operation: "post-layout-initialization",
+			error: error,
+		});
 	}
 }
 
@@ -254,115 +325,183 @@ function registerEditorIntegrations(plugin: TaskNotesPlugin): void {
 }
 
 export function initializeServicesLazily(plugin: TaskNotesPlugin): void {
-	setTimeout(async () => {
-		try {
-			plugin.pomodoroService = new PomodoroService(plugin);
-			await plugin.pomodoroService.initialize();
-			await plugin.icsSubscriptionService.initialize();
-
-			plugin.autoExportService = new AutoExportService(plugin);
-			plugin.autoExportService.start();
-
-			plugin.googleCalendarService.on("data-changed", () => {
-				plugin.notifyDataChanged(undefined, false, true);
-			});
-			await plugin.googleCalendarService.initialize();
-
-			plugin.taskCalendarSyncService = new (await import("../services/TaskCalendarSyncService"))
-				.TaskCalendarSyncService(plugin, plugin.googleCalendarService);
-
-			plugin.registerEvent(
-				plugin.emitter.on("file-deleted", (data: FileDeletedEventData) => {
-					if (!plugin.taskCalendarSyncService?.isEnabled()) {
-						return;
-					}
-
-					const eventIdKey = plugin.fieldMapper.toUserField("googleCalendarEventId");
-					const prevCache = data.prevCache as { frontmatter?: Record<string, unknown> } | undefined;
-					const eventId = prevCache?.frontmatter?.[eventIdKey];
-
-					if (typeof eventId === "string" && eventId.length > 0) {
-						plugin.taskCalendarSyncService
-							.deleteTaskFromCalendarByPath(data.path, eventId)
-							.catch((error) => {
-								console.warn(
-									"Failed to delete task from Google Calendar on file deletion:",
-									error
-								);
-							});
-					}
-				})
-			);
-
-			plugin.microsoftCalendarService.on("data-changed", () => {
-				plugin.notifyDataChanged(undefined, false, true);
-			});
-			await plugin.microsoftCalendarService.initialize();
-
-			await initializeHTTPAPI(plugin);
-
-			const { TaskLinkDetectionService } = await import("../services/TaskLinkDetectionService");
-			plugin.taskLinkDetectionService = new TaskLinkDetectionService(plugin);
-
-			const { InstantTaskConvertService } = await import(
-				"../services/InstantTaskConvertService"
-			);
-			plugin.instantTaskConvertService = new InstantTaskConvertService(
-				plugin,
-				plugin.statusManager,
-				plugin.priorityManager
-			);
-
-			const { createInstantConvertButtons } = await import("../editor/InstantConvertButtons");
-			plugin.registerEditorExtension(createInstantConvertButtons(plugin));
-
-			plugin.taskUpdateListenerForEditor = plugin.emitter.on(
-				EVENT_TASK_UPDATED,
-				(data: { path?: string; updatedTask?: TaskInfo }) => {
-					plugin.app.workspace.iterateRootLeaves((leaf) => {
-						if (leaf.view && leaf.view.getViewType() === "markdown") {
-							const editor = (leaf.view as MarkdownView).editor;
-							if (editor && (editor as Editor & { cm?: EditorView }).cm) {
-								const taskPath = data?.path || data?.updatedTask?.path;
-								dispatchTaskUpdate((editor as Editor & { cm: EditorView }).cm, taskPath);
-							}
-						}
-					});
+	window.setTimeout(() => {
+		void (async () => {
+			try {
+				if (!plugin.pomodoroService) {
+					plugin.pomodoroService = new PomodoroService(plugin);
+					await plugin.pomodoroService.initialize();
 				}
-			);
 
-			plugin.registerEvent(
-				plugin.app.workspace.on("active-leaf-change", (leaf) => {
-					setTimeout(() => {
-						if (leaf && leaf.view && leaf.view.getViewType() === "markdown") {
-							const editor = (leaf.view as MarkdownView).editor;
-							if (editor && (editor as Editor & { cm?: EditorView }).cm) {
-								dispatchTaskUpdate((editor as Editor & { cm: EditorView }).cm);
+				plugin.autoExportService = new AutoExportService(plugin);
+				plugin.autoExportService.start();
+
+				if (!isCalendarIntegrationDisabledOnMobile(plugin.settings)) {
+					await plugin.icsSubscriptionService.initialize();
+
+					plugin.googleCalendarService.on("data-changed", () => {
+						plugin.notifyDataChanged(undefined, false, true);
+					});
+					await plugin.googleCalendarService.initialize();
+
+					plugin.taskCalendarSyncService = new (
+						await import("../services/TaskCalendarSyncService")
+					).TaskCalendarSyncService(plugin, plugin.googleCalendarService);
+					await plugin.taskCalendarSyncService.initializeExternalFileReconciliation();
+					plugin.taskCalendarSyncService.startRecoveryQueueProcessor();
+
+					plugin.registerEvent(
+						plugin.emitter.on("file-updated", (data: FileUpdatedEventData) => {
+							if (!plugin.taskCalendarSyncService || !data?.path) {
+								return;
 							}
-						}
-					}, 50);
-				})
-			);
 
-			plugin.registerEvent(
-				plugin.app.workspace.on("layout-change", () => {
-					setTimeout(() => {
-						const activeView = plugin.app.workspace.getActiveViewOfType(MarkdownView);
-						if (activeView) {
-							const editor = activeView.editor;
-							if (editor && (editor as Editor & { cm?: EditorView }).cm) {
-								dispatchTaskUpdate((editor as Editor & { cm: EditorView }).cm);
+							plugin.taskCalendarSyncService
+								.handleExternalTaskFileUpdated(data.path, data.updatedTask)
+								.catch((error) => {
+									tasknotesLogger.warn(
+										"Failed to reconcile externally updated task with Google Calendar:",
+										{
+											category: "provider",
+											operation: "reconcile-external-task-file-update",
+											error: error,
+										}
+									);
+								});
+						})
+					);
+
+					plugin.registerEvent(
+						plugin.emitter.on("file-deleted", (data: FileDeletedEventData) => {
+							if (!plugin.taskCalendarSyncService) {
+								return;
 							}
-						}
-					}, 100);
-				})
-			);
 
-			plugin.setupStatusBarEventListeners();
-			plugin.setupTimeTrackingEventListeners();
-			await plugin.checkForVersionUpdate();
-		} catch (error) {
-			console.error("Error during lazy service initialization:", error);
-		}
+							const eventIdKey =
+								plugin.fieldMapper.toUserField("googleCalendarEventId");
+							const exceptionEventIdKey = plugin.fieldMapper.toUserField(
+								"googleCalendarExceptionEventId"
+							);
+							const prevCache = data.prevCache as
+								| { frontmatter?: Record<string, unknown> }
+								| undefined;
+							const eventId = prevCache?.frontmatter?.[eventIdKey];
+							const exceptionEventId = prevCache?.frontmatter?.[exceptionEventIdKey];
+
+							if (
+								(typeof eventId === "string" && eventId.length > 0) ||
+								(typeof exceptionEventId === "string" && exceptionEventId.length > 0)
+							) {
+								plugin.taskCalendarSyncService
+									.deleteTaskFromCalendarByPath(
+										data.path,
+										typeof eventId === "string" ? eventId : undefined,
+										typeof exceptionEventId === "string"
+											? exceptionEventId
+											: undefined
+									)
+									.catch((error) => {
+										tasknotesLogger.warn(
+											"Failed to delete task from Google Calendar on file deletion:",
+											{
+												category: "provider",
+												operation:
+													"delete-task-google-calendar-on-file-deletion",
+												error: error,
+											}
+										);
+									});
+							}
+						})
+					);
+
+					plugin.microsoftCalendarService.on("data-changed", () => {
+						plugin.notifyDataChanged(undefined, false, true);
+					});
+					await plugin.microsoftCalendarService.initialize();
+				}
+
+				plugin.taskFileLifecycleReconciliationService =
+					new TaskFileLifecycleReconciliationService(plugin);
+				await plugin.taskFileLifecycleReconciliationService.initialize();
+
+				await initializeHTTPAPI(plugin);
+
+				const { TaskLinkDetectionService } = await import(
+					"../services/TaskLinkDetectionService"
+				);
+				plugin.taskLinkDetectionService = new TaskLinkDetectionService(plugin);
+
+				const { InstantTaskConvertService } = await import(
+					"../services/InstantTaskConvertService"
+				);
+				plugin.instantTaskConvertService = new InstantTaskConvertService(
+					plugin,
+					plugin.statusManager,
+					plugin.priorityManager
+				);
+
+				const { createInstantConvertButtons } = await import(
+					"../editor/InstantConvertButtons"
+				);
+				plugin.registerEditorExtension(createInstantConvertButtons(plugin));
+
+				plugin.taskUpdateListenerForEditor = plugin.emitter.on(
+					EVENT_TASK_UPDATED,
+					(data: { path?: string; updatedTask?: TaskInfo }) => {
+						plugin.app.workspace.iterateRootLeaves((leaf) => {
+							if (leaf.view && leaf.view.getViewType() === "markdown") {
+								const editor = (leaf.view as MarkdownView).editor;
+								const cm = getCodeMirrorEditor(editor);
+								if (cm) {
+									const taskPath = data?.path || data?.updatedTask?.path;
+									dispatchTaskUpdate(cm as EditorView, taskPath);
+								}
+							}
+						});
+					}
+				);
+
+				plugin.registerEvent(
+					plugin.app.workspace.on("active-leaf-change", (leaf) => {
+						window.setTimeout(() => {
+							if (leaf && leaf.view && leaf.view.getViewType() === "markdown") {
+								const editor = (leaf.view as MarkdownView).editor;
+								const cm = getCodeMirrorEditor(editor);
+								if (cm) {
+									dispatchTaskUpdate(cm as EditorView);
+								}
+							}
+						}, 50);
+					})
+				);
+
+				plugin.registerEvent(
+					plugin.app.workspace.on("layout-change", () => {
+						window.setTimeout(() => {
+							const activeView =
+								plugin.app.workspace.getActiveViewOfType(MarkdownView);
+							if (activeView) {
+								const editor = activeView.editor;
+								const cm = getCodeMirrorEditor(editor);
+								if (cm) {
+									dispatchTaskUpdate(cm as EditorView);
+								}
+							}
+						}, 100);
+					})
+				);
+
+				plugin.setupStatusBarEventListeners();
+				plugin.setupTimeTrackingEventListeners();
+				await plugin.checkForVersionUpdate();
+			} catch (error) {
+				tasknotesLogger.error("Error during lazy service initialization:", {
+					category: "internal",
+					operation: "lazy-service-initialization",
+					error: error,
+				});
+			}
+		})();
 	}, 10);
 }

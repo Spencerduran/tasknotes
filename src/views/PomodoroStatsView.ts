@@ -1,13 +1,19 @@
-import { ItemView, WorkspaceLeaf, Setting } from "obsidian";
-import { format, startOfWeek, endOfWeek, startOfDay } from "date-fns";
+import { ItemView, Menu, Notice, WorkspaceLeaf, Setting, setIcon, setTooltip } from "obsidian";
+import { format, startOfWeek, endOfWeek } from "date-fns";
+import type { Day } from "date-fns";
 import TaskNotesPlugin from "../main";
 import { POMODORO_STATS_VIEW_TYPE, PomodoroHistoryStats, PomodoroSessionHistory } from "../types";
-import {
-	parseTimestamp,
-	getTodayLocal,
-	createUTCDateFromLocalCalendarDate,
-} from "../utils/dateUtils";
+import { showConfirmationModal } from "../modals/ConfirmationModal";
+import { getTodayLocal, createUTCDateFromLocalCalendarDate } from "../utils/dateUtils";
 import { getSessionDuration } from "../utils/pomodoroUtils";
+import { calculatePomodoroStats } from "../utils/pomodoroStats";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Views/PomodoroStatsView" });
+
+function isDay(value: number): value is Day {
+	return Number.isInteger(value) && value >= 0 && value <= 6;
+}
 
 export class PomodoroStatsView extends ItemView {
 	plugin: TaskNotesPlugin;
@@ -40,24 +46,9 @@ export class PomodoroStatsView extends ItemView {
 		return this.plugin.i18n.translate(key, params);
 	}
 
-	/**
-	 * Calculate actual duration in minutes with backward compatibility
-	 */
-	private calculateActualDuration(
-		activePeriods: Array<{ startTime: string; endTime?: string }>
-	): number {
-		return activePeriods
-			.filter((period) => period.endTime) // Only completed periods
-			.reduce((total, period) => {
-				const start = new Date(period.startTime);
-				const end = period.endTime ? new Date(period.endTime) : new Date();
-				const durationMs = end.getTime() - start.getTime();
-				return total + Math.round(durationMs / (1000 * 60)); // Convert to minutes
-			}, 0);
-	}
-
 	async onOpen() {
 		await this.plugin.onReady();
+		await this.waitForPomodoroService();
 		await this.render();
 	}
 
@@ -66,6 +57,7 @@ export class PomodoroStatsView extends ItemView {
 	}
 
 	async render() {
+		this.contentEl.empty();
 		const container = this.contentEl.createDiv({
 			cls: "tasknotes-plugin tasknotes-container pomodoro-stats-container pomodoro-stats-view",
 		});
@@ -76,13 +68,18 @@ export class PomodoroStatsView extends ItemView {
 		});
 		new Setting(header).setName(this.t("views.pomodoroStats.heading")).setHeading();
 
+		const headerActions = header.createDiv({
+			cls: "pomodoro-stats-view__header-actions",
+		});
+		this.renderBasesMigrationHelp(headerActions);
+
 		// Refresh button
-		const refreshButton = header.createEl("button", {
+		const refreshButton = headerActions.createEl("button", {
 			cls: "pomodoro-stats-refresh-button pomodoro-stats-view__refresh-button",
 			text: this.t("views.pomodoroStats.refresh"),
 		});
 		this.registerDomEvent(refreshButton, "click", () => {
-			this.refreshStats();
+			void this.refreshStats();
 		});
 
 		// Overview section (like TickTick)
@@ -142,87 +139,100 @@ export class PomodoroStatsView extends ItemView {
 		await this.refreshStats();
 	}
 
-	private async refreshStats() {
-		try {
-			await Promise.all([
-				this.updateOverviewStats(),
-				this.updateTodayStats(),
-				this.updateWeekStats(),
-				this.updateOverallStats(),
-				this.updateRecentSessions(),
-			]);
-		} catch (error) {
-			console.error("Failed to refresh stats:", error);
+	private renderBasesMigrationHelp(container: HTMLElement): void {
+		if (this.plugin.settings.pomodoroStorageLocation === "daily-notes") {
+			return;
+		}
+
+		const helpButton = container.createEl("button", {
+			cls: "pomodoro-stats-view__bases-help",
+		});
+		const title = this.t("views.pomodoroStats.basesMigration.title");
+		const description = this.t("views.pomodoroStats.basesMigration.description");
+		setIcon(helpButton, "help-circle");
+		helpButton.setAttr("aria-label", `${title}: ${description}`);
+		setTooltip(helpButton, description, {
+			placement: "bottom",
+		});
+	}
+
+	private async waitForPomodoroService(): Promise<void> {
+		const startedAt = Date.now();
+		while (!this.plugin.pomodoroService && Date.now() - startedAt < 5000) {
+			await new Promise((resolve) => window.setTimeout(resolve, 50));
 		}
 	}
 
-	private async updateOverviewStats() {
-		if (!this.overviewStatsEl) return;
+	private async refreshStats() {
+		try {
+			if (!this.plugin.pomodoroService) {
+				return;
+			}
 
-		const todayStats = await this.plugin.pomodoroService.getTodayStats();
-		const overallStats = await this.calculateOverallStatsFromHistory();
+			const todayLocal = getTodayLocal();
+			const todayUTCAnchor = createUTCDateFromLocalCalendarDate(todayLocal);
+			const yesterdayLocal = new Date(todayLocal);
+			yesterdayLocal.setDate(yesterdayLocal.getDate() - 1);
+			const yesterdayUTCAnchor = createUTCDateFromLocalCalendarDate(yesterdayLocal);
+			const firstDaySetting = this.plugin.settings.calendarViewSettings.firstDay || 0;
+			const weekStartsOn = isDay(firstDaySetting) ? firstDaySetting : 0;
+			const weekStartOptions: { weekStartsOn: Day } = {
+				weekStartsOn,
+			};
+			const weekStart = startOfWeek(todayUTCAnchor, weekStartOptions);
+			const weekEnd = endOfWeek(todayUTCAnchor, weekStartOptions);
 
-		// Use UTC-anchored dates for consistent timezone handling
-		const todayLocal = getTodayLocal();
-		const yesterdayLocal = new Date(todayLocal);
-		yesterdayLocal.setDate(yesterdayLocal.getDate() - 1);
-		const yesterdayUTCAnchor = createUTCDateFromLocalCalendarDate(yesterdayLocal);
-		const yesterdayStats = await this.calculateStatsForRange(
-			yesterdayUTCAnchor,
-			yesterdayUTCAnchor
-		);
+			const [todayStats, yesterdayStats, weekStats, history] = await Promise.all([
+				this.plugin.pomodoroService.getTodayStats(),
+				this.plugin.pomodoroService.getStatsForDate(yesterdayUTCAnchor),
+				this.plugin.pomodoroService.getStatsForDateRange(weekStart, weekEnd),
+				this.plugin.pomodoroService.getSessionHistory(),
+			]);
+			const overallStats = calculatePomodoroStats(history);
 
-		this.renderOverviewStats(this.overviewStatsEl, todayStats, overallStats, yesterdayStats);
+			if (this.overviewStatsEl) {
+				this.renderOverviewStats(
+					this.overviewStatsEl,
+					todayStats,
+					overallStats,
+					yesterdayStats
+				);
+			}
+
+			if (this.todayStatsEl) {
+				this.renderStatsGrid(this.todayStatsEl, todayStats);
+			}
+
+			if (this.weekStatsEl) {
+				this.renderStatsGrid(this.weekStatsEl, weekStats);
+			}
+
+			if (this.overallStatsEl) {
+				this.renderStatsGrid(this.overallStatsEl, overallStats);
+			}
+
+			if (this.recentSessionsEl) {
+				this.renderRecentSessions(this.recentSessionsEl, history);
+			}
+		} catch (error) {
+			tasknotesLogger.error("Failed to refresh stats:", {
+				category: "stale-data",
+				operation: "refresh-stats",
+				error: error,
+			});
+		}
 	}
 
-	private async updateTodayStats() {
-		if (!this.todayStatsEl) return;
-
-		const stats = await this.plugin.pomodoroService.getTodayStats();
-		this.renderStatsGrid(this.todayStatsEl, stats);
-	}
-
-	private async updateWeekStats() {
-		if (!this.weekStatsEl) return;
-
-		// Use UTC-anchored today for consistent timezone handling
-		const todayLocal = getTodayLocal();
-		const todayUTCAnchor = createUTCDateFromLocalCalendarDate(todayLocal);
-		const firstDaySetting = this.plugin.settings.calendarViewSettings.firstDay || 0;
-		const weekStartOptions = { weekStartsOn: firstDaySetting as 0 | 1 | 2 | 3 | 4 | 5 | 6 };
-		const weekStart = startOfWeek(todayUTCAnchor, weekStartOptions);
-		const weekEnd = endOfWeek(todayUTCAnchor, weekStartOptions);
-
-		const stats = await this.calculateStatsForRange(weekStart, weekEnd);
-		this.renderStatsGrid(this.weekStatsEl, stats);
-	}
-
-	private async updateOverallStats() {
-		if (!this.overallStatsEl) return;
-
-		const history = await this.plugin.pomodoroService.getSessionHistory();
-		const stats = this.calculateOverallStats(history);
-		this.renderStatsGrid(this.overallStatsEl, stats);
-	}
-
-	private async calculateOverallStatsFromHistory(): Promise<PomodoroHistoryStats> {
-		const history = await this.plugin.pomodoroService.getSessionHistory();
-		return this.calculateOverallStats(history);
-	}
-
-	private async updateRecentSessions() {
-		if (!this.recentSessionsEl) return;
-
-		const history = await this.plugin.pomodoroService.getSessionHistory();
+	private renderRecentSessions(container: HTMLElement, history: PomodoroSessionHistory[]) {
 		const recentSessions = history
 			.filter((session: PomodoroSessionHistory) => session.type === "work")
 			.slice(-10)
 			.reverse();
 
-		this.recentSessionsEl.empty();
+		container.empty();
 
 		if (recentSessions.length === 0) {
-			this.recentSessionsEl.createDiv({
+			container.createDiv({
 				cls: "pomodoro-no-sessions pomodoro-stats-view__no-sessions",
 				text: this.t("views.pomodoroStats.recents.empty"),
 			});
@@ -230,8 +240,12 @@ export class PomodoroStatsView extends ItemView {
 		}
 
 		for (const session of recentSessions) {
-			const sessionEl = this.recentSessionsEl.createDiv({
+			const sessionEl = container.createDiv({
 				cls: "pomodoro-session-item pomodoro-stats-view__session-item",
+			});
+			this.registerDomEvent(sessionEl, "contextmenu", (event: MouseEvent) => {
+				event.preventDefault();
+				this.showSessionContextMenu(event, session);
 			});
 
 			const dateEl = sessionEl.createSpan({
@@ -273,6 +287,62 @@ export class PomodoroStatsView extends ItemView {
 				const taskName = session.taskPath.split("/").pop()?.replace(".md", "") || "";
 				taskEl.textContent = taskName;
 			}
+
+			const deleteButton = sessionEl.createEl("button", {
+				cls: "pomodoro-stats-view__session-delete-button",
+				attr: {
+					type: "button",
+					"aria-label": this.t("views.pomodoroStats.recents.deleteAria"),
+				},
+			});
+			setIcon(deleteButton, "trash-2");
+			setTooltip(deleteButton, this.t("views.pomodoroStats.recents.delete"), {
+				placement: "top",
+			});
+			this.registerDomEvent(deleteButton, "click", (event: MouseEvent) => {
+				event.preventDefault();
+				event.stopPropagation();
+				void this.confirmDeleteSession(session);
+			});
+		}
+	}
+
+	private showSessionContextMenu(event: MouseEvent, session: PomodoroSessionHistory): void {
+		const menu = new Menu();
+		menu.addItem((item) => {
+			item.setTitle(this.t("views.pomodoroStats.recents.delete"));
+			item.setIcon("trash");
+			item.onClick(() => {
+				void this.confirmDeleteSession(session);
+			});
+		});
+		menu.showAtMouseEvent(event);
+	}
+
+	private async confirmDeleteSession(session: PomodoroSessionHistory): Promise<void> {
+		const confirmed = await showConfirmationModal(this.plugin.app, {
+			title: this.t("views.pomodoroStats.recents.deleteConfirmTitle"),
+			message: this.t("views.pomodoroStats.recents.deleteConfirmMessage"),
+			confirmText: this.t("views.pomodoroStats.recents.deleteConfirmButton"),
+			cancelText: this.t("common.cancel"),
+			isDestructive: true,
+		});
+
+		if (!confirmed || !this.plugin.pomodoroService) {
+			return;
+		}
+
+		const deleted = await this.plugin.pomodoroService.deleteSessionFromHistory(session);
+		new Notice(
+			this.t(
+				deleted
+					? "views.pomodoroStats.recents.deleteSuccess"
+					: "views.pomodoroStats.recents.deleteNotFound"
+			)
+		);
+
+		if (deleted) {
+			await this.refreshStats();
 		}
 	}
 
@@ -444,73 +514,5 @@ export class PomodoroStatsView extends ItemView {
 			cls: "stat-label pomodoro-stats-view__stat-label",
 			text: this.t("views.pomodoroStats.stats.completion"),
 		});
-	}
-
-	private async calculateStatsForRange(
-		startDate: Date,
-		endDate: Date
-	): Promise<PomodoroHistoryStats> {
-		const history = await this.plugin.pomodoroService.getSessionHistory();
-
-		// Normalize range boundaries to start of day for safe comparison
-		const normalizedStartDate = startOfDay(startDate);
-		const normalizedEndDate = startOfDay(endDate);
-
-		// Filter sessions within date range
-		const rangeSessions = history.filter((session: PomodoroSessionHistory) => {
-			try {
-				// Parse the session timestamp safely and normalize to start of day
-				const sessionTimestamp = parseTimestamp(session.startTime);
-				const sessionDate = startOfDay(sessionTimestamp);
-
-				// Safe date comparison using normalized dates
-				return sessionDate >= normalizedStartDate && sessionDate <= normalizedEndDate;
-			} catch (error) {
-				console.error("Error parsing session timestamp for filtering:", {
-					sessionStartTime: session.startTime,
-					error,
-				});
-				return false; // Exclude sessions with invalid timestamps
-			}
-		});
-
-		return this.calculateStatsFromSessions(rangeSessions);
-	}
-
-	private calculateOverallStats(history: PomodoroSessionHistory[]): PomodoroHistoryStats {
-		return this.calculateStatsFromSessions(history);
-	}
-
-	private calculateStatsFromSessions(sessions: PomodoroSessionHistory[]): PomodoroHistoryStats {
-		// Filter work sessions only
-		const workSessions = sessions.filter((session) => session.type === "work");
-		const completedWork = workSessions.filter((session) => session.completed);
-
-		// Calculate streak from most recent sessions
-		let currentStreak = 0;
-		for (let i = workSessions.length - 1; i >= 0; i--) {
-			if (workSessions[i].completed) {
-				currentStreak++;
-			} else {
-				break;
-			}
-		}
-
-		const totalMinutes = completedWork.reduce(
-			(sum, session) => sum + getSessionDuration(session),
-			0
-		);
-		const averageSessionLength =
-			completedWork.length > 0 ? totalMinutes / completedWork.length : 0;
-		const completionRate =
-			workSessions.length > 0 ? (completedWork.length / workSessions.length) * 100 : 0;
-
-		return {
-			pomodorosCompleted: completedWork.length,
-			currentStreak,
-			totalMinutes,
-			averageSessionLength: Math.round(averageSessionLength),
-			completionRate: Math.round(completionRate),
-		};
 	}
 }

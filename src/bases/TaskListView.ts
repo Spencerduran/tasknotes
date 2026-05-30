@@ -1,9 +1,10 @@
-/* eslint-disable @typescript-eslint/no-non-null-assertion */
-import { Notice, TFile, setIcon } from "obsidian";
+/* eslint-disable @typescript-eslint/no-non-null-assertion -- Legacy Bases view rendering narrows DOM references through lifecycle checks. */
+import { Menu, Notice, TFile, setIcon } from "obsidian";
+import type { BasesView, BasesViewFactory } from "obsidian";
 import TaskNotesPlugin from "../main";
 import { BasesViewBase } from "./BasesViewBase";
 import { TaskInfo } from "../types";
-import { identifyTaskNotesFromBasesData, BasesDataItem } from "./helpers";
+import { identifyTaskNotesFromBasesData } from "./helpers";
 import { createTaskCard, showTaskContextMenu, type TaskCardOptions } from "../ui/TaskCard";
 import { renderGroupTitle } from "./groupTitleRenderer";
 import { type LinkServices } from "../ui/renderers/linkRenderer";
@@ -12,74 +13,162 @@ import { PriorityContextMenu } from "../components/PriorityContextMenu";
 import { RecurrenceContextMenu } from "../components/RecurrenceContextMenu";
 import { showConfirmationModal } from "../modals/ConfirmationModal";
 import { ReminderModal } from "../modals/ReminderModal";
-import { getDatePart, getTimePart, getCurrentTimestamp, parseDateToUTC, createUTCDateFromLocalCalendarDate } from "../utils/dateUtils";
+import {
+	getDatePart,
+	getTimePart,
+	getCurrentTimestamp,
+	parseDateToUTC,
+	createUTCDateFromLocalCalendarDate,
+} from "../utils/dateUtils";
+import { stringifyUnknown } from "../utils/stringUtils";
 import { VirtualScroller } from "../utils/VirtualScroller";
 import {
-	stripPropertyPrefix,
 	isSortOrderInSortConfig,
 	prepareSortOrderUpdate,
 	applySortOrderPlan,
 	DropOperationQueue,
+	type SortOrderPlan,
 } from "./sortOrderUtils";
+import { clearStaticStyleClasses } from "../utils/staticStyleClasses";
+import { computeBasesFormulas, isObsidianListProperty } from "./basesViewAdapters";
+import { coerceGroupKeyForFrontmatter as coercePropertyGroupKeyForFrontmatter } from "./propertyValueCoercion";
+import {
+	getTaskListDropSegments,
+	reconstructTaskListDropTarget,
+	resolveTaskListInsertionSlot,
+	type TaskListDropBaselineCard,
+	type TaskListDropSegment,
+	type TaskListInsertionSlot,
+} from "./taskListDragGeometry";
+import {
+	buildTaskListGroupedRenderItems,
+	buildTaskListGroupedScopePaths,
+	buildTaskListPathProperties,
+	buildTaskListSubPropertyRenderItems,
+	buildTaskListSubPropertyScopePaths,
+	groupTasksByTaskListSubProperty,
+	type TaskListGroup,
+	type TaskListHeaderItem,
+	type TaskListRenderItem,
+	type TaskListVirtualItem,
+} from "./taskListGrouping";
+import {
+	applyTaskListDropFrontmatterMutation,
+	buildTaskListDropSideEffectTask,
+	buildTaskListGroupDropPlan,
+} from "./taskListDropPlanning";
+import {
+	applySortOrderUpdatesToItems,
+	applySortOrderUpdatesToTaskCache,
+	buildSortOrderUpdateMap,
+	moveItemsRelativeToTarget,
+} from "./manualOrderState";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
 
-type TaskListDropBaselineCard = {
-	path: string;
-	groupKey: string | null;
-	card: HTMLElement;
-	top: number;
-	bottom: number;
-	midpoint: number;
+const tasknotesLogger = createTaskNotesLogger({ tag: "Bases/TaskListView" });
+
+type TaskListDataAdapterWithView = {
+	basesView: TaskListView;
 };
 
-type TaskListDropSegment = {
-	groupKey: string | null;
-	cards: TaskListDropBaselineCard[];
+type TaskListControllerView = {
+	name?: string;
+	groupBy?: string | { property?: string };
 };
 
-type TaskListInsertionSlot = {
-	groupKey: string | null;
-	segmentIndex: number;
-	insertionIndex: number;
-	element: HTMLElement;
-	position: "before" | "after";
+type TaskListController = {
+	query?: { views?: TaskListControllerView[] };
+	viewName?: string;
+};
+
+type TaskListEphemeralState = {
+	collapsedGroups?: unknown;
+	collapsedSubGroups?: unknown;
+	scrollTop?: unknown;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function isTaskListEphemeralState(value: unknown): value is TaskListEphemeralState {
+	return isRecord(value);
+}
+
+function normalizeExpandedRelationshipFilterMode(value: unknown): "inherit" | "show-all" {
+	if (typeof value === "number") {
+		return value === 1 ? "show-all" : "inherit";
+	}
+
+	const normalized = stringifyUnknown(value)
+		.trim()
+		.toLowerCase()
+		.replace(/^['"]|['"]$/g, "")
+		.replace(/[_\s]+/g, "-");
+
+	if (normalized === "show-all" || normalized === "1") {
+		return "show-all";
+	}
+
+	if (normalized === "inherit" || normalized === "0") {
+		return "inherit";
+	}
+
+	return "inherit";
+}
+
+type DefaultCollapsedState = "Expanded" | "Collapsed";
+
+type GroupHierarchySnapshot = {
+	primaryGroupKeys: string[];
+	subGroupKeysByParent: Map<string, string[]>;
 };
 
 export class TaskListView extends BasesViewBase {
 	type = "tasknotesTaskList";
 
+	private configLoaded = false; // Track if we've successfully loaded config
 	private itemsContainer: HTMLElement | null = null;
 	private currentTaskElements = new Map<string, HTMLElement>();
 	private lastRenderWasGrouped = false;
 	private lastFlatPaths: string[] = [];
+	private lastVirtualItems: TaskListVirtualItem[] = [];
 	private lastTaskSignatures = new Map<string, string>();
+	private lastCardRenderSignature = "";
 	private taskInfoCache = new Map<string, TaskInfo>();
 	private clickTimeouts = new Map<string, number>();
 	private currentTargetDate = createUTCDateFromLocalCalendarDate(new Date());
 	private containerListenersRegistered = false;
-	private virtualScroller: VirtualScroller<any> | null = null; // Can render TaskInfo or group headers
+	private virtualScroller: VirtualScroller<TaskListVirtualItem> | null = null; // Can render TaskInfo or group headers
 	private useVirtualScrolling = false;
 	private collapsedGroups = new Set<string>(); // Track collapsed group keys
 	private collapsedSubGroups = new Set<string>(); // Track collapsed sub-group keys
 	private subGroupPropertyId: string | null = null; // Property ID for sub-grouping
+	private defaultCollapsedState: DefaultCollapsedState = "Expanded";
 	private expandedRelationshipFilterMode: TaskCardOptions["expandedRelationshipFilterMode"] =
 		"inherit";
 	private currentVisibleTaskPaths = new Set<string>();
+	private currentVisibleTaskOrder = new Map<string, number>();
+	private currentPrimaryGroupKeys: string[] = [];
+	private currentSubGroupKeysByParent = new Map<string, string[]>();
+	private initializedPrimaryGroupKeys = new Set<string>();
+	private initializedSubGroupKeys = new Set<string>();
+	private deferCollapseDefaultForNextSnapshot = false;
 	private collapseSubtasks = false; // Hide subtasks from top-level when their parent is also in the view
-	private configLoaded = false; // Track if we've successfully loaded config
 
 	// Drag-to-reorder state
-	private basesController: any;
+	private basesController: TaskListController;
 	private draggedTaskPath: string | null = null;
 	private dragGroupKey: string | null = null;
 	private currentInsertionGroupKey: string | null = null;
-	private currentInsertionSegmentIndex: number = -1;
-	private currentInsertionIndex: number = -1;
+	private currentInsertionSegmentIndex = -1;
+	private currentInsertionIndex = -1;
 	private pendingDragClientY: number | null = null;
-	private pendingRender: boolean = false;
+	private pendingRender = false;
 	private taskGroupKeys = new Map<string, string>(); // task path → group key (set during grouped render)
 	private sortScopeTaskPaths = new Map<string, string[]>();
 	private sortScopeCandidateTaskPaths = new Map<string, string[]>();
-	private dragOverRafId: number = 0; // rAF handle for throttled dragover
+	private dragOverRafId = 0; // rAF handle for throttled dragover
 	private dragContainer: HTMLElement | null = null; // Container holding siblings during drag
 	private currentDropSlotElement: HTMLElement | null = null;
 	private currentDropSlotPosition: "before" | "after" | null = null;
@@ -97,13 +186,14 @@ export class TaskListView extends BasesViewBase {
 	private readonly UNGROUPED_SORT_SCOPE_KEY = "__ungrouped__";
 	private readonly CARD_NO_DRAG_SELECTOR =
 		'[data-tn-no-drag="true"], a, button, input, select, textarea, [contenteditable="true"]';
+	private readonly CARD_DRAG_HANDLE_SELECTOR = '[data-tn-drag-handle="true"]';
 
-	constructor(controller: any, containerEl: HTMLElement, plugin: TaskNotesPlugin) {
+	constructor(controller: unknown, containerEl: HTMLElement, plugin: TaskNotesPlugin) {
 		super(controller, containerEl, plugin);
-		this.basesController = controller;
+		this.basesController = controller as TaskListController;
 		// BasesView now provides this.data, this.config, and this.app directly
 		// Update the data adapter to use this BasesView instance
-		(this.dataAdapter as any).basesView = this;
+		(this.dataAdapter as unknown as TaskListDataAdapterWithView).basesView = this;
 	}
 
 	/**
@@ -115,6 +205,87 @@ export class TaskListView extends BasesViewBase {
 		this.readViewOptions();
 		// Call parent onload which sets up container and listeners
 		super.onload();
+		this.registerGroupContextMenuListeners();
+	}
+
+	/**
+	 * Register contextmenu listeners for group collapse actions.
+	 * - Right-click on a primary group header → expand/collapse branch
+	 * - Right-click on empty container area → expand/collapse all groups
+	 */
+	private registerGroupContextMenuListeners(): void {
+		if (!this.rootElement) return;
+
+		this.rootElement.addEventListener("contextmenu", (event: MouseEvent) => {
+			const target = event.target as HTMLElement;
+
+			// Check if right-clicking on a primary group header (not a subgroup)
+			const groupHeader = target.closest<HTMLElement>(".task-group-header");
+			if (groupHeader) {
+				const groupSection = groupHeader.closest<HTMLElement>(".task-group");
+				const groupKey = groupSection?.dataset.groupKey;
+				if (groupKey && !this.isSubGroupKey(groupKey)) {
+					event.preventDefault();
+					this.showGroupHeaderContextMenu(event, groupKey);
+					return;
+				}
+			}
+
+			// Check if right-clicking on empty area (not on a task card or group header)
+			const isOnTaskCard = target.closest(".task-card");
+			if (!isOnTaskCard && !groupHeader && this.currentPrimaryGroupKeys.length > 0) {
+				event.preventDefault();
+				this.showContainerContextMenu(event);
+			}
+		});
+	}
+
+	private showGroupHeaderContextMenu(event: MouseEvent, groupKey: string): void {
+		const subGroupKeys = this.currentSubGroupKeysByParent.get(groupKey);
+		if (!subGroupKeys || subGroupKeys.length === 0) return;
+
+		const allSubGroupsCollapsed = subGroupKeys.every((key) =>
+			this.collapsedSubGroups.has(key)
+		);
+		const menu = new Menu();
+
+		menu.addItem((item) => {
+			item.setTitle(allSubGroupsCollapsed ? "Expand subgroups" : "Collapse subgroups")
+				.setIcon(allSubGroupsCollapsed ? "list-tree" : "list-collapse")
+				.onClick(() => void this.setSubGroupsCollapsed(groupKey, !allSubGroupsCollapsed));
+		});
+
+		menu.showAtMouseEvent(event);
+	}
+
+	private showContainerContextMenu(event: MouseEvent): void {
+		const menu = new Menu();
+
+		menu.addItem((item) => {
+			item.setTitle("Expand all groups")
+				.setIcon("chevrons-down")
+				.onClick(() => void this.setAllPrimaryGroupsCollapsed(false));
+		});
+
+		menu.addItem((item) => {
+			item.setTitle("Collapse all groups")
+				.setIcon("chevrons-up")
+				.onClick(() => void this.setAllPrimaryGroupsCollapsed(true));
+		});
+
+		menu.addItem((item) => {
+			item.setTitle("Expand all groups and subgroups")
+				.setIcon("list-tree")
+				.onClick(() => void this.setAllGroupsAndSubGroupsCollapsed(false));
+		});
+
+		menu.addItem((item) => {
+			item.setTitle("Collapse all groups and subgroups")
+				.setIcon("list-collapse")
+				.onClick(() => void this.setAllGroupsAndSubGroupsCollapsed(true));
+		});
+
+		menu.showAtMouseEvent(event);
 	}
 
 	/**
@@ -122,21 +293,31 @@ export class TaskListView extends BasesViewBase {
 	 */
 	private readViewOptions(): void {
 		// Guard: config may not be set yet if called too early
-		if (!this.config || typeof this.config.get !== 'function') {
-			console.debug('[TaskListView] Config not available yet in readViewOptions');
+		if (!this.config || typeof this.config.get !== "function") {
+			tasknotesLogger.debug("[TaskListView] Config not available yet in readViewOptions", {
+				category: "configuration",
+				operation: "config-not-yet-readviewoptions",
+			});
 			return;
 		}
 
 		try {
-			this.subGroupPropertyId = this.config.getAsPropertyId('subGroup');
+			this.subGroupPropertyId = this.config.getAsPropertyId("subGroup");
 			// Read enableSearch toggle (default: false for backward compatibility)
-			const enableSearchValue = this.config.get('enableSearch');
+			const enableSearchValue = this.config.get("enableSearch");
 			this.enableSearch = (enableSearchValue as boolean) ?? false;
+			const defaultCollapsedStateValue = this.config.get("defaultCollapsedState");
+
+			this.defaultCollapsedState =
+				defaultCollapsedStateValue === "Collapsed" || defaultCollapsedStateValue === "1"
+					? "Collapsed"
+					: "Expanded";
 			const expandedRelationshipFilterModeValue = this.config.get(
 				"expandedRelationshipFilterMode"
 			);
-			this.expandedRelationshipFilterMode =
-				expandedRelationshipFilterModeValue === "show-all" ? "show-all" : "inherit";
+			this.expandedRelationshipFilterMode = normalizeExpandedRelationshipFilterMode(
+				expandedRelationshipFilterModeValue
+			);
 			// Read collapseSubtasks option (default: false)
 			this.collapseSubtasks = (this.config.get("collapseSubtasks") as boolean) === true;
 			// When collapsing subtasks, force show-all so expanded subtasks still display
@@ -147,8 +328,119 @@ export class TaskListView extends BasesViewBase {
 			this.configLoaded = true;
 		} catch (e) {
 			// Use defaults
-			console.warn('[TaskListView] Failed to parse config:', e);
+			tasknotesLogger.warn("[TaskListView] Failed to parse config:", {
+				category: "configuration",
+				operation: "parse-config",
+				error: e,
+			});
 		}
+	}
+
+	private clearGroupingSnapshot(): void {
+		this.currentPrimaryGroupKeys = [];
+		this.currentSubGroupKeysByParent.clear();
+	}
+
+	private initializeCollapseStateForSnapshot(
+		primaryGroupKeys: string[],
+		subGroupKeysByParent: Map<string, string[]>
+	): void {
+		const shouldSeedCollapsedState =
+			this.defaultCollapsedState === "Collapsed" && !this.deferCollapseDefaultForNextSnapshot;
+
+		for (const primaryGroupKey of primaryGroupKeys) {
+			if (this.initializedPrimaryGroupKeys.has(primaryGroupKey)) {
+				continue;
+			}
+
+			this.initializedPrimaryGroupKeys.add(primaryGroupKey);
+			if (shouldSeedCollapsedState) {
+				this.collapsedGroups.add(primaryGroupKey);
+			}
+		}
+
+		for (const subGroupKeys of subGroupKeysByParent.values()) {
+			for (const subGroupKey of subGroupKeys) {
+				if (this.initializedSubGroupKeys.has(subGroupKey)) {
+					continue;
+				}
+
+				this.initializedSubGroupKeys.add(subGroupKey);
+				if (shouldSeedCollapsedState) {
+					this.collapsedSubGroups.add(subGroupKey);
+				}
+			}
+		}
+
+		this.deferCollapseDefaultForNextSnapshot = false;
+	}
+
+	private applyGroupingSnapshot(snapshot: GroupHierarchySnapshot): void {
+		const subGroupKeysByParent = new Map<string, string[]>();
+		for (const [primaryKey, subGroupKeys] of snapshot.subGroupKeysByParent.entries()) {
+			subGroupKeysByParent.set(primaryKey, [...subGroupKeys]);
+		}
+
+		this.initializeCollapseStateForSnapshot(snapshot.primaryGroupKeys, subGroupKeysByParent);
+		this.currentPrimaryGroupKeys = [...snapshot.primaryGroupKeys];
+		this.currentSubGroupKeysByParent = subGroupKeysByParent;
+	}
+
+	private createGroupedHierarchySnapshot(
+		groups: readonly TaskListGroup[],
+		taskNotes: readonly TaskInfo[]
+	): GroupHierarchySnapshot {
+		const snapshot: GroupHierarchySnapshot = {
+			primaryGroupKeys: [],
+			subGroupKeysByParent: new Map<string, string[]>(),
+		};
+		const pathToProps = this.subGroupPropertyId
+			? buildTaskListPathProperties(this.dataAdapter.extractDataItems())
+			: new Map<string, Record<string, unknown>>();
+
+		for (const group of groups) {
+			const primaryKey = this.dataAdapter.convertGroupKeyToString(group.key);
+			const groupPaths = new Set(group.entries.map((entry) => entry.file?.path));
+			const groupTasks = taskNotes.filter((task) => groupPaths.has(task.path));
+
+			if (groupTasks.length === 0) {
+				continue;
+			}
+
+			snapshot.primaryGroupKeys.push(primaryKey);
+			if (!this.subGroupPropertyId) {
+				continue;
+			}
+
+			const subGroupKeys: string[] = [];
+			const subGroups = groupTasksByTaskListSubProperty(
+				groupTasks,
+				this.subGroupPropertyId,
+				pathToProps
+			);
+
+			for (const [subKey, subTasks] of subGroups) {
+				if (subTasks.length === 0) {
+					continue;
+				}
+				subGroupKeys.push(`${primaryKey}:${subKey}`);
+			}
+
+			if (subGroupKeys.length > 0) {
+				snapshot.subGroupKeysByParent.set(primaryKey, subGroupKeys);
+			}
+		}
+
+		return snapshot;
+	}
+
+	private createSubPropertyHierarchySnapshot(
+		groupedTasks: Map<string, TaskInfo[]>
+	): GroupHierarchySnapshot {
+		return {
+			primaryGroupKeys: Array.from(groupedTasks.keys()),
+			subGroupKeysByParent: new Map<string, string[]>(),
+		};
 	}
 
 	protected setupContainer(): void {
@@ -156,7 +448,23 @@ export class TaskListView extends BasesViewBase {
 
 		// Make rootElement fill its container and establish flex context
 		if (this.rootElement) {
-			this.rootElement.style.cssText = "display: flex; flex-direction: column; height: 100%;";
+			this.rootElement.classList.remove(
+				"tn-static-display-block-2a1b75c9",
+				"tn-static-display-flex-75816cae",
+				"tn-static-display-flex-8bb39979",
+				"tn-static-display-inline-block-60e32dcb",
+				"tn-static-display-inline-cccfa456",
+				"tn-static-display-inline-flex-f984c520",
+				"tn-static-display-none-6b99de8b",
+				"tn-static-flex-direction-column-06c8b5ed",
+				"tn-static-height-0-7a31cef0",
+				"tn-static-height-100-62264068",
+				"tn-static-height-12px-06c0747e",
+				"tn-static-height-16px-30de4aee",
+				"tn-static-height-24px-29a11d37",
+				"tn-static-min-height-800px-997b4c8c"
+			);
+			this.rootElement.classList.add("tn-static-display-flex-4d51fc62");
 		}
 
 		// Use correct document for pop-out window support
@@ -168,7 +476,25 @@ export class TaskListView extends BasesViewBase {
 		// Use flex: 1 to fill available space in the rootElement flex container
 		// max-height: 100vh prevents unbounded growth when embedded in notes
 		// overflow-y: auto provides scrolling when content exceeds available height
-		itemsContainer.style.cssText = "margin-top: 12px; flex: 1; max-height: 100vh; overflow-y: auto; position: relative;";
+		itemsContainer.classList.remove(
+			"tn-static-flex-1-14e3b769",
+			"tn-static-flex-1-97445a8d",
+			"tn-static-font-size-12px-b0cc7e05",
+			"tn-static-margin-top-0-5rem-3dc98b5e",
+			"tn-static-margin-top-0-d462248a",
+			"tn-static-margin-top-16px-1b0f4999",
+			"tn-static-margin-top-1rem-2239d6d5",
+			"tn-static-margin-top-20px-a26bda7d",
+			"tn-static-margin-top-30px-2fbbbcd4",
+			"tn-static-margin-top-4px-96ad6099",
+			"tn-static-margin-top-8px-8a77e5a3",
+			"tn-static-margin-top-8px-f4f01e68",
+			"tn-static-max-height-400px-f0787633",
+			"tn-static-overflow-y-auto-03df744e",
+			"tn-static-overflow-y-clip-c5043043",
+			"tn-static-position-relative-d461c96d"
+		);
+		itemsContainer.classList.add("tn-static-margin-top-12px-91e0f558");
 		this.rootElement?.appendChild(itemsContainer);
 		this.itemsContainer = itemsContainer;
 		this.registerContainerListeners();
@@ -186,8 +512,9 @@ export class TaskListView extends BasesViewBase {
 			return;
 		}
 
-		// Ensure view options are read (in case config wasn't available in onload)
-		if (!this.configLoaded && this.config) {
+		// Always re-read view options to catch config changes such as
+		// switching expanded relationship filtering modes in Bases.
+		if (this.config) {
 			this.readViewOptions();
 		}
 
@@ -195,10 +522,10 @@ export class TaskListView extends BasesViewBase {
 		if (this.rootElement) {
 			this.setupSearch(this.rootElement);
 		}
-
 		try {
 			// Skip rendering if we have no data yet (prevents flickering during data updates)
 			if (!this.data?.data) {
+				this.clearGroupingSnapshot();
 				return;
 			}
 
@@ -206,7 +533,7 @@ export class TaskListView extends BasesViewBase {
 			const dataItems = this.dataAdapter.extractDataItems();
 
 			// Compute Bases formulas for TaskNotes items
-			await this.computeFormulas(dataItems);
+			computeBasesFormulas(this.data, dataItems);
 
 			let taskNotes = await identifyTaskNotesFromBasesData(dataItems, this.plugin);
 
@@ -219,6 +546,7 @@ export class TaskListView extends BasesViewBase {
 				this.clearAllTaskElements();
 				this.sortScopeTaskPaths.clear();
 				this.sortScopeCandidateTaskPaths.clear();
+				this.clearGroupingSnapshot();
 				this.renderEmptyState();
 				this.lastRenderWasGrouped = false;
 				return;
@@ -244,17 +572,21 @@ export class TaskListView extends BasesViewBase {
 				if (this.lastRenderWasGrouped) {
 					this.clearAllTaskElements();
 				}
+				this.clearGroupingSnapshot();
 				await this.renderFlat(taskNotes);
 				this.lastRenderWasGrouped = false;
 			}
-
 			// Check if we have grouped data
-		} catch (error: any) {
-			console.error("[TaskNotes][TaskListView] Error rendering:", error);
+		} catch (error: unknown) {
+			tasknotesLogger.error("[TaskNotes][TaskListView] Error rendering:", {
+				category: "persistence",
+				operation: "rendering",
+				error: error,
+			});
 			this.clearAllTaskElements();
 			this.sortScopeTaskPaths.clear();
 			this.sortScopeCandidateTaskPaths.clear();
-			this.renderError(error);
+			this.renderError(error instanceof Error ? error : new Error(String(error)));
 		}
 	}
 
@@ -294,7 +626,8 @@ export class TaskListView extends BasesViewBase {
 			for (const view of controller.query.views) {
 				if (view?.name === controller.viewName) {
 					if (view.groupBy) {
-						if (typeof view.groupBy === "object" && view.groupBy.property) return view.groupBy.property;
+						if (typeof view.groupBy === "object" && view.groupBy.property)
+							return view.groupBy.property;
 						if (typeof view.groupBy === "string") return view.groupBy;
 					}
 					return null;
@@ -330,16 +663,120 @@ export class TaskListView extends BasesViewBase {
 		}
 	}
 
-	private isListTypeProperty(propertyName: string): boolean {
-		const metadataTypeManager = (this.plugin.app as any).metadataTypeManager;
-		if (metadataTypeManager?.properties) {
-			const propertyInfo = metadataTypeManager.properties[propertyName.toLowerCase()];
-			if (propertyInfo?.type) {
-				const listTypes = new Set(["multitext", "tags", "aliases"]);
-				if (listTypes.has(propertyInfo.type)) {
-					return true;
-				}
+	private getVirtualItemTask(item: TaskListVirtualItem): TaskInfo | null {
+		if ("type" in item) {
+			return item.type === "task" ? item.task : null;
+		}
+		return item;
+	}
+
+	private getVirtualItemPath(item: TaskListVirtualItem): string | null {
+		return this.getVirtualItemTask(item)?.path ?? null;
+	}
+
+	private getVirtualItemGroupKey(item: TaskListVirtualItem): string | null {
+		if ("type" in item) {
+			return item.type === "task" ? item.groupKey : null;
+		}
+		return null;
+	}
+
+	private rebuildSortScopesFromVirtualItems(items: TaskListVirtualItem[]): void {
+		const groupedPaths = new Map<string | null, string[]>();
+		const flatPaths: string[] = [];
+
+		for (const item of items) {
+			const task = this.getVirtualItemTask(item);
+			if (!task) continue;
+
+			flatPaths.push(task.path);
+			const groupKey = this.getVirtualItemGroupKey(item);
+			const paths = groupedPaths.get(groupKey) ?? [];
+			paths.push(task.path);
+			groupedPaths.set(groupKey, paths);
+		}
+
+		if (groupedPaths.size > 0) {
+			this.setSortScopePaths(groupedPaths);
+		} else {
+			this.setSortScopePaths([[null, flatPaths]]);
+		}
+	}
+
+	private applyOptimisticSortOrderResult(
+		draggedPath: string,
+		targetPath: string,
+		above: boolean,
+		targetGroupKey: string | null,
+		sourceGroupKey: string | null,
+		sortOrderPlan: SortOrderPlan
+	): boolean {
+		if (sourceGroupKey !== targetGroupKey) {
+			return false;
+		}
+
+		const sortOrdersByPath = buildSortOrderUpdateMap(draggedPath, sortOrderPlan);
+		applySortOrderUpdatesToTaskCache(this.taskInfoCache, sortOrdersByPath, (task) => {
+			this.lastTaskSignatures.set(task.path, this.buildTaskSignature(task));
+		});
+
+		if (this.virtualScroller && this.lastVirtualItems.length > 0) {
+			const items = moveItemsRelativeToTarget(
+				this.lastVirtualItems,
+				(item) => this.getVirtualItemPath(item),
+				[draggedPath],
+				targetPath,
+				above
+			);
+			if (!items) {
+				return false;
 			}
+
+			applySortOrderUpdatesToItems(
+				items,
+				(item) => this.getVirtualItemTask(item),
+				sortOrdersByPath,
+				(task) => {
+					this.taskInfoCache.set(task.path, task);
+					this.lastTaskSignatures.set(task.path, this.buildTaskSignature(task));
+				}
+			);
+
+			this.lastVirtualItems = items;
+			this.virtualScroller.updateItems(items);
+			this.rebuildSortScopesFromVirtualItems(items);
+			this.setCurrentVisibleTaskPaths(
+				items
+					.map((item) => this.getVirtualItemTask(item))
+					.filter((task): task is TaskInfo => !!task)
+			);
+			this.lastFlatPaths = items
+				.map((item) => this.getVirtualItemPath(item))
+				.filter((path): path is string => !!path);
+			return true;
+		}
+
+		const draggedCard = this.itemsContainer?.querySelector<HTMLElement>(
+			`.task-card[data-task-path="${CSS.escape(draggedPath)}"]`
+		);
+		const targetCard = this.itemsContainer?.querySelector<HTMLElement>(
+			`.task-card[data-task-path="${CSS.escape(targetPath)}"]`
+		);
+		if (!draggedCard || !targetCard) {
+			return false;
+		}
+
+		if (above) {
+			targetCard.before(draggedCard);
+		} else {
+			targetCard.after(draggedCard);
+		}
+		return true;
+	}
+
+	private isListTypeProperty(propertyName: string): boolean {
+		if (isObsidianListProperty(this.plugin.app, propertyName)) {
+			return true;
 		}
 
 		const contextsField = this.plugin.fieldMapper.toUserField("contexts");
@@ -355,11 +792,29 @@ export class TaskListView extends BasesViewBase {
 		]).has(propertyName);
 	}
 
-	private async confirmLargeReorder(editCount: number, targetGroupKey: string | null): Promise<boolean> {
+	private coerceGroupKeyForFrontmatter(
+		property: string,
+		groupKey: string
+	): string | number | boolean {
+		return coercePropertyGroupKeyForFrontmatter(
+			this.plugin.app,
+			property,
+			groupKey,
+			this.plugin.settings.userFields
+		);
+	}
+
+	private async confirmLargeReorder(
+		editCount: number,
+		targetGroupKey: string | null
+	): Promise<boolean> {
 		const sortOrderField = this.plugin.settings.fieldMapping.sortOrder;
-		const scopeLabel = targetGroupKey === null
-			? this.plugin.i18n.translate("views.taskList.reorder.scope.ungrouped")
-			: this.plugin.i18n.translate("views.taskList.reorder.scope.group", { group: targetGroupKey });
+		const scopeLabel =
+			targetGroupKey === null
+				? this.plugin.i18n.translate("views.taskList.reorder.scope.ungrouped")
+				: this.plugin.i18n.translate("views.taskList.reorder.scope.group", {
+						group: targetGroupKey,
+					});
 
 		return showConfirmationModal(this.plugin.app, {
 			title: this.plugin.i18n.translate("common.reorder.confirmLargeTitle"),
@@ -375,13 +830,11 @@ export class TaskListView extends BasesViewBase {
 
 	private getEventTargetElement(target: EventTarget | null): HTMLElement | null {
 		const node = target as Node | null;
-		if (!node || typeof (node as any).nodeType !== "number") {
+		if (!node || typeof node.nodeType !== "number") {
 			return null;
 		}
 
-		return node.nodeType === Node.ELEMENT_NODE
-			? (node as HTMLElement)
-			: node.parentElement;
+		return node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
 	}
 
 	private shouldSuppressCardDrag(target: EventTarget | null, cardEl: HTMLElement): boolean {
@@ -390,7 +843,45 @@ export class TaskListView extends BasesViewBase {
 			return false;
 		}
 
-		return !!targetEl.closest(this.CARD_NO_DRAG_SELECTOR);
+		if (targetEl.closest(this.CARD_NO_DRAG_SELECTOR)) {
+			return true;
+		}
+
+		return (
+			this.isMobileDragHandleOnlyMode(cardEl) &&
+			!targetEl.closest(this.CARD_DRAG_HANDLE_SELECTOR)
+		);
+	}
+
+	private isMobileDragHandleOnlyMode(cardEl: HTMLElement): boolean {
+		return cardEl.ownerDocument.body.classList.contains("is-mobile");
+	}
+
+	private setupCardDragHandle(cardEl: HTMLElement): void {
+		cardEl.classList.add("task-card--reorderable");
+		cardEl.classList.toggle(
+			"task-card--drag-handle-only",
+			this.isMobileDragHandleOnlyMode(cardEl)
+		);
+
+		const existingHandle = cardEl.querySelector<HTMLElement>(this.CARD_DRAG_HANDLE_SELECTOR);
+		if (existingHandle) {
+			existingHandle.setAttribute("draggable", "true");
+			return;
+		}
+
+		const handle = cardEl.ownerDocument.createElement("div");
+		handle.className = "task-card__drag-handle";
+		handle.dataset.tnDragHandle = "true";
+		handle.setAttribute("draggable", "true");
+		handle.setAttribute("aria-label", "Drag to reorder");
+		handle.setAttribute("title", "Drag to reorder");
+		setIcon(handle, "grip-vertical");
+		handle.addEventListener("click", (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+		});
+		cardEl.insertBefore(handle, cardEl.firstChild);
 	}
 
 	/**
@@ -398,20 +889,34 @@ export class TaskListView extends BasesViewBase {
 	 * Drop-target handling (dragover/drop) is done via container-level delegation
 	 * in setupContainerDragHandlers() for robustness with virtual scrolling.
 	 */
-	private setupCardDragHandlers(cardEl: HTMLElement, task: TaskInfo, groupKey: string | null): void {
+	private setupCardDragHandlers(
+		cardEl: HTMLElement,
+		task: TaskInfo,
+		groupKey: string | null
+	): void {
 		let dragOriginTarget: EventTarget | null = null;
 		const restoreCardDraggable = () => {
-			cardEl.setAttribute("draggable", "true");
+			cardEl.setAttribute(
+				"draggable",
+				this.isMobileDragHandleOnlyMode(cardEl) ? "false" : "true"
+			);
 			dragOriginTarget = null;
 		};
 
-		cardEl.addEventListener("mousedown", (e: MouseEvent) => {
-			dragOriginTarget = e.target;
-			cardEl.setAttribute(
-				"draggable",
-				this.shouldSuppressCardDrag(e.target, cardEl) ? "false" : "true"
-			);
-		}, { capture: true });
+		this.setupCardDragHandle(cardEl);
+		restoreCardDraggable();
+
+		cardEl.addEventListener(
+			"mousedown",
+			(e: MouseEvent) => {
+				dragOriginTarget = e.target;
+				cardEl.setAttribute(
+					"draggable",
+					this.shouldSuppressCardDrag(e.target, cardEl) ? "false" : "true"
+				);
+			},
+			{ capture: true }
+		);
 		cardEl.addEventListener("mouseup", restoreCardDraggable);
 		cardEl.addEventListener("click", restoreCardDraggable, { capture: true });
 
@@ -439,13 +944,50 @@ export class TaskListView extends BasesViewBase {
 			const container = this.itemsContainer;
 
 			// Collapse dragged card on next frame (after browser captures drag image)
-			requestAnimationFrame(() => {
-				cardEl.style.height = "0";
-				cardEl.style.overflow = "hidden";
-				cardEl.style.padding = "0";
-				cardEl.style.margin = "0";
-				cardEl.style.border = "none";
-				cardEl.style.opacity = "0";
+			window.requestAnimationFrame(() => {
+				cardEl.classList.remove(
+					"tn-static-display-flex-4d51fc62",
+					"tn-static-height-100-62264068",
+					"tn-static-height-12px-06c0747e",
+					"tn-static-height-16px-30de4aee",
+					"tn-static-height-24px-29a11d37",
+					"tn-static-min-height-800px-997b4c8c"
+				);
+				cardEl.classList.add("tn-static-height-0-7a31cef0");
+				cardEl.classList.remove("tn-static-flex-1-14e3b769");
+				cardEl.classList.add("tn-static-overflow-hidden-69824400");
+				cardEl.classList.remove(
+					"tn-static-margin-8px-0-0-0-a2eb8382",
+					"tn-static-padding-0-16px-16px-16px-f1aa998c",
+					"tn-static-padding-12px-43bef435",
+					"tn-static-padding-16px-287f770e",
+					"tn-static-padding-20px-769fed37",
+					"tn-static-padding-20px-7a035d95",
+					"tn-static-padding-20px-ebe8e48c",
+					"tn-static-padding-2px-8px-c8eea84a",
+					"tn-static-padding-2rem-42aa6d9c"
+				);
+				cardEl.classList.add("tn-static-padding-0-41d7d7e2");
+				cardEl.classList.remove(
+					"tn-static-margin-0-auto-266e9b04",
+					"tn-static-margin-0-db0d5f36",
+					"tn-static-margin-0-var-size-4-2-77f7dc08",
+					"tn-static-margin-2px-0-edce9b14",
+					"tn-static-margin-8px-0-0-0-a2eb8382",
+					"tn-static-padding-12px-43bef435",
+					"tn-static-padding-20px-ebe8e48c"
+				);
+				cardEl.classList.add("tn-static-margin-0-11696618");
+				cardEl.classList.remove(
+					"tn-static-border-1px-solid-var-background-mo-b65b5121",
+					"tn-static-padding-12px-43bef435"
+				);
+				cardEl.classList.add("tn-static-border-none-2eda1daa");
+				cardEl.classList.remove(
+					"tn-static-opacity-0-6-d95b59ac",
+					"tn-static-opacity-1-c6e7979d"
+				);
+				cardEl.classList.add("tn-static-opacity-0-8d919cb5");
 
 				// Set up gap/slot on siblings
 				if (container) {
@@ -467,7 +1009,7 @@ export class TaskListView extends BasesViewBase {
 			restoreCardDraggable();
 
 			// Restore collapsed card
-			cardEl.style.cssText = "";
+			clearStaticStyleClasses(cardEl);
 			cardEl.classList.remove("task-card--dragging");
 
 			// Clean up gap/slot state
@@ -500,17 +1042,39 @@ export class TaskListView extends BasesViewBase {
 		});
 	}
 
+	private shouldEnableManualReordering(): boolean {
+		return isSortOrderInSortConfig(
+			this.dataAdapter,
+			this.plugin.settings.fieldMapping.sortOrder
+		);
+	}
+
+	private configureCardForManualReordering(
+		cardEl: HTMLElement,
+		task: TaskInfo,
+		groupKey: string | null
+	): void {
+		if (!this.shouldEnableManualReordering()) {
+			return;
+		}
+
+		cardEl.setAttribute("draggable", "true");
+		this.setupCardDragHandlers(cardEl, task, groupKey);
+	}
+
 	private clearDropIndicators(): void {
-		this.itemsContainer?.querySelectorAll(
-			".task-card--drop-above, .task-card--drop-below, .task-list-view__drop-slot-before, .task-list-view__drop-slot-after"
-		).forEach(el => {
-			el.classList.remove(
-				"task-card--drop-above",
-				"task-card--drop-below",
-				"task-list-view__drop-slot-before",
-				"task-list-view__drop-slot-after"
-			);
-		});
+		this.itemsContainer
+			?.querySelectorAll(
+				".task-card--drop-above, .task-card--drop-below, .task-list-view__drop-slot-before, .task-list-view__drop-slot-after"
+			)
+			.forEach((el) => {
+				el.classList.remove(
+					"task-card--drop-above",
+					"task-card--drop-below",
+					"task-list-view__drop-slot-before",
+					"task-list-view__drop-slot-after"
+				);
+			});
 		this.currentDropSlotElement = null;
 		this.currentDropSlotPosition = null;
 	}
@@ -523,16 +1087,18 @@ export class TaskListView extends BasesViewBase {
 			this.dragContainer.style.removeProperty("--tn-drag-gap");
 		}
 		// Clean from entire items container (safety net)
-		this.itemsContainer?.querySelectorAll<HTMLElement>(
-			".task-card--drag-shift, .task-card--shift-down, .task-list-view__drop-slot-before, .task-list-view__drop-slot-after"
-		).forEach(el => {
-			el.classList.remove(
-				"task-card--drag-shift",
-				"task-card--shift-down",
-				"task-list-view__drop-slot-before",
-				"task-list-view__drop-slot-after"
-			);
-		});
+		this.itemsContainer
+			?.querySelectorAll<HTMLElement>(
+				".task-card--drag-shift, .task-card--shift-down, .task-list-view__drop-slot-before, .task-list-view__drop-slot-after"
+			)
+			.forEach((el) => {
+				el.classList.remove(
+					"task-card--drag-shift",
+					"task-card--shift-down",
+					"task-list-view__drop-slot-before",
+					"task-list-view__drop-slot-after"
+				);
+			});
 		this.dragContainer = null;
 		this.currentDropSlotElement = null;
 		this.currentDropSlotPosition = null;
@@ -543,44 +1109,14 @@ export class TaskListView extends BasesViewBase {
 	}
 
 	private getDropSegments(): TaskListDropSegment[] {
-		const cards = this.getDropBaselineCards();
-		if (cards.length === 0) return [];
-
-		const segments: TaskListDropSegment[] = [];
-		for (const card of cards) {
-			const previousSegment = segments[segments.length - 1];
-			if (!previousSegment || previousSegment.groupKey !== card.groupKey) {
-				segments.push({
-					groupKey: card.groupKey,
-					cards: [card],
-				});
-				continue;
-			}
-			previousSegment.cards.push(card);
-		}
-
-		return segments;
+		return getTaskListDropSegments(this.getDropBaselineCards());
 	}
 
 	private reconstructDropTargetFromInsertionSlot(
 		segmentIndex: number,
 		insertionIndex: number
 	): { taskPath: string; above: boolean } | null {
-		const segment = this.getDropSegments()[segmentIndex];
-		if (!segment || segment.cards.length === 0) return null;
-
-		const clampedIndex = Math.max(0, Math.min(insertionIndex, segment.cards.length));
-		if (clampedIndex === 0) {
-			return {
-				taskPath: segment.cards[0].path,
-				above: true,
-			};
-		}
-
-		return {
-			taskPath: segment.cards[clampedIndex - 1].path,
-			above: false,
-		};
+		return reconstructTaskListDropTarget(this.getDropSegments(), segmentIndex, insertionIndex);
 	}
 
 	private getCurrentInsertionTarget(): { taskPath: string; above: boolean } | null {
@@ -595,7 +1131,10 @@ export class TaskListView extends BasesViewBase {
 		return this.getVisibleSortScopePaths(groupKey);
 	}
 
-	private getReorderScopeQueueKey(groupKey: string | null, groupByPropertyId: string | null): string {
+	private getReorderScopeQueueKey(
+		groupKey: string | null,
+		groupByPropertyId: string | null
+	): string {
 		if (!groupByPropertyId) {
 			return "manual-sort:list";
 		}
@@ -603,7 +1142,7 @@ export class TaskListView extends BasesViewBase {
 		return `manual-sort:${groupByPropertyId}:${this.getSortScopeKey(groupKey)}`;
 	}
 
-	private syncGroupedDragMetadata(items: any[]): void {
+	private syncGroupedDragMetadata(items: TaskListRenderItem[]): void {
 		this.taskGroupKeys.clear();
 		const groupedPaths = new Map<string | null, string[]>();
 		for (const item of items) {
@@ -616,35 +1155,9 @@ export class TaskListView extends BasesViewBase {
 		this.setSortScopePaths(groupedPaths);
 	}
 
-	private buildGroupedScopePaths(groups: any[], taskNotes: TaskInfo[]): Map<string | null, string[]> {
-		const taskPaths = new Set(taskNotes.map((task) => task.path));
-		const groupedPaths = new Map<string | null, string[]>();
-
-		for (const group of groups) {
-			const groupKey = this.dataAdapter.convertGroupKeyToString(group.key);
-			const paths = group.entries
-				.map((entry: any) => entry.file?.path)
-				.filter((path: string | undefined): path is string => !!path && taskPaths.has(path));
-			groupedPaths.set(groupKey, paths);
-		}
-
-		return groupedPaths;
-	}
-
-	private buildSubPropertyScopePaths(groupedTasks: Map<string, TaskInfo[]>): Map<string | null, string[]> {
-		const groupedPaths = new Map<string | null, string[]>();
-		for (const [groupKey, tasks] of groupedTasks) {
-			groupedPaths.set(groupKey, tasks.map((task) => task.path));
-		}
-		return groupedPaths;
-	}
-
 	private updateDropSlotPreview(slot: TaskListInsertionSlot): void {
 		const { element, position } = slot;
-		if (
-			element === this.currentDropSlotElement &&
-			position === this.currentDropSlotPosition
-		) {
+		if (element === this.currentDropSlotElement && position === this.currentDropSlotPosition) {
 			return;
 		}
 
@@ -675,12 +1188,8 @@ export class TaskListView extends BasesViewBase {
 			this.dragOverRafId = 0;
 		}
 
-		const clientY = this.pendingDragClientY ?? clientYFallback;
-		if (clientY === null) {
-			return this.currentInsertionSegmentIndex >= 0 && this.currentInsertionIndex >= 0;
-		}
-
-		return this.updateResolvedInsertionSlot(clientY);
+		this.pendingDragClientY = null;
+		return this.updateResolvedInsertionSlot(clientYFallback);
 	}
 
 	private getVisibleDropCards(): HTMLElement[] {
@@ -690,7 +1199,9 @@ export class TaskListView extends BasesViewBase {
 			this.itemsContainer.querySelectorAll<HTMLElement>(".task-card[data-task-path]")
 		).filter((card) => {
 			if (card.dataset.taskPath === this.draggedTaskPath) return false;
-			const parentTaskCard = card.parentElement?.closest<HTMLElement>(".task-card[data-task-path]");
+			const parentTaskCard = card.parentElement?.closest<HTMLElement>(
+				".task-card[data-task-path]"
+			);
 			return !parentTaskCard;
 		});
 	}
@@ -744,53 +1255,8 @@ export class TaskListView extends BasesViewBase {
 
 	private resolveClosestInsertionSlot(clientY: number): TaskListInsertionSlot | null {
 		const segments = this.getDropSegments();
-		if (segments.length === 0) return null;
-
 		const localY = this.getContainerLocalY(clientY);
-		let selectedSegmentIndex = segments.length - 1;
-
-		for (let index = 0; index < segments.length; index++) {
-			const currentSegment = segments[index];
-			const previousSegment = index > 0 ? segments[index - 1] : null;
-			const nextSegment = index < segments.length - 1 ? segments[index + 1] : null;
-			const firstCard = currentSegment.cards[0];
-			const lastCard = currentSegment.cards[currentSegment.cards.length - 1];
-			const lowerBoundary = previousSegment
-				? (previousSegment.cards[previousSegment.cards.length - 1].bottom + firstCard.top) / 2
-				: Number.NEGATIVE_INFINITY;
-			const upperBoundary = nextSegment
-				? (lastCard.bottom + nextSegment.cards[0].top) / 2
-				: Number.POSITIVE_INFINITY;
-
-			if (localY < upperBoundary || index === segments.length - 1) {
-				if (localY >= lowerBoundary || index === 0) {
-					selectedSegmentIndex = index;
-					break;
-				}
-			}
-		}
-
-		const selectedSegment = segments[selectedSegmentIndex];
-		const cardsInSegment = selectedSegment.cards;
-		const targetIndex = cardsInSegment.findIndex((card) => localY < card.midpoint);
-		if (targetIndex === -1) {
-			const lastCard = cardsInSegment[cardsInSegment.length - 1];
-			return {
-				groupKey: selectedSegment.groupKey,
-				segmentIndex: selectedSegmentIndex,
-				insertionIndex: cardsInSegment.length,
-				element: lastCard.card,
-				position: "after",
-			};
-		}
-
-		return {
-			groupKey: selectedSegment.groupKey,
-			segmentIndex: selectedSegmentIndex,
-			insertionIndex: targetIndex,
-			element: cardsInSegment[targetIndex].card,
-			position: "before",
-		};
+		return resolveTaskListInsertionSlot(segments, localY);
 	}
 
 	/**
@@ -826,10 +1292,11 @@ export class TaskListView extends BasesViewBase {
 			// Throttle visual updates via rAF
 			this.pendingDragClientY = e.clientY;
 			if (!this.dragOverRafId) {
-				this.dragOverRafId = requestAnimationFrame(() => {
+				this.dragOverRafId = window.requestAnimationFrame(() => {
 					this.dragOverRafId = 0;
 
 					const clientY = this.pendingDragClientY;
+					this.pendingDragClientY = null;
 					if (clientY === null) return;
 
 					this.updateResolvedInsertionSlot(clientY);
@@ -845,41 +1312,48 @@ export class TaskListView extends BasesViewBase {
 			}
 		});
 
-		this.itemsContainer.addEventListener("drop", async (e: DragEvent) => {
-			e.preventDefault();
-			if (!this.draggedTaskPath) return;
+		this.itemsContainer.addEventListener("drop", (e: DragEvent) => {
+			void (async () => {
+				e.preventDefault();
+				if (!this.draggedTaskPath) return;
 
-			if (!this.flushPendingInsertionSlot(e.clientY) && this.currentInsertionIndex < 0) return;
+				if (!this.flushPendingInsertionSlot(e.clientY) && this.currentInsertionIndex < 0)
+					return;
 
-			const draggedPath = this.draggedTaskPath;
-			const sourceGroupKey = this.dragGroupKey;
-			const targetGroupKey = this.currentInsertionGroupKey;
-			const targetVisiblePaths = this.getVisibleSortScopePathsForDrag(targetGroupKey);
-			const insertionSegmentIndex = this.currentInsertionSegmentIndex;
-			const insertionIndex = this.currentInsertionIndex;
-			const dropTarget = insertionSegmentIndex >= 0 && insertionIndex >= 0
-				? this.reconstructDropTargetFromInsertionSlot(insertionSegmentIndex, insertionIndex)
-				: null;
-			if (!draggedPath || !dropTarget) return;
+				const draggedPath = this.draggedTaskPath;
+				const sourceGroupKey = this.dragGroupKey;
+				const targetGroupKey = this.currentInsertionGroupKey;
+				const targetVisiblePaths = this.getVisibleSortScopePathsForDrag(targetGroupKey);
+				const insertionSegmentIndex = this.currentInsertionSegmentIndex;
+				const insertionIndex = this.currentInsertionIndex;
+				const dropTarget =
+					insertionSegmentIndex >= 0 && insertionIndex >= 0
+						? this.reconstructDropTargetFromInsertionSlot(
+								insertionSegmentIndex,
+								insertionIndex
+							)
+						: null;
+				if (!draggedPath || !dropTarget) return;
 
-			this.clearDropIndicators();
-			this.cleanupDragShift();
+				this.clearDropIndicators();
+				this.cleanupDragShift();
 
-			this.draggedTaskPath = null;
-			this.dragGroupKey = null;
-			this.currentInsertionGroupKey = null;
-			this.currentInsertionSegmentIndex = -1;
-			this.currentInsertionIndex = -1;
-			this.pendingDragClientY = null;
+				this.draggedTaskPath = null;
+				this.dragGroupKey = null;
+				this.currentInsertionGroupKey = null;
+				this.currentInsertionSegmentIndex = -1;
+				this.currentInsertionIndex = -1;
+				this.pendingDragClientY = null;
 
-			await this.handleSortOrderDrop(
-				draggedPath,
-				dropTarget.taskPath,
-				dropTarget.above,
-				targetGroupKey,
-				sourceGroupKey,
-				targetVisiblePaths
-			);
+				await this.handleSortOrderDrop(
+					draggedPath,
+					dropTarget.taskPath,
+					dropTarget.above,
+					targetGroupKey,
+					sourceGroupKey,
+					targetVisiblePaths
+				);
+			})();
 		});
 	}
 
@@ -894,34 +1368,34 @@ export class TaskListView extends BasesViewBase {
 		const groupByPropertyId = this.getGroupByPropertyId();
 		const reorderScopeKey = this.getReorderScopeQueueKey(targetGroupKey, groupByPropertyId);
 		await this.dropQueue.enqueue(reorderScopeKey, async () => {
-			const cleanGroupBy = groupByPropertyId ? stripPropertyPrefix(groupByPropertyId) : null;
-			const isFormulaGrouping = !!groupByPropertyId?.startsWith("formula.");
-			const isListGrouping = !!cleanGroupBy && this.isListTypeProperty(cleanGroupBy);
+			const groupDropPlan = buildTaskListGroupDropPlan({
+				groupByPropertyId,
+				sourceGroupKey,
+				targetGroupKey,
+				lookupMappingKey: (propertyName) =>
+					this.plugin.fieldMapper.lookupMappingKey(propertyName),
+				isListTypeProperty: (propertyName) => this.isListTypeProperty(propertyName),
+			});
 
-			if (isFormulaGrouping) {
-				new Notice(this.plugin.i18n.translate("views.taskList.errors.formulaGroupingReadOnly"));
+			if (groupDropPlan.isFormulaGrouping) {
+				new Notice(
+					this.plugin.i18n.translate("views.taskList.errors.formulaGroupingReadOnly")
+				);
 				return;
 			}
-
-			const normalizedTargetGroupKey = targetGroupKey === "None" ? null : targetGroupKey;
-			const needsGroupUpdate = !!groupByPropertyId && normalizedTargetGroupKey !== sourceGroupKey;
-
-			// Detect if the groupBy property maps to a known TaskInfo field
-			const groupByTaskProp = cleanGroupBy
-				? this.plugin.fieldMapper.lookupMappingKey(cleanGroupBy)
-				: null;
 
 			// Compute sort_order first (read-only — no file writes yet)
 			const sortOrderPlan = await prepareSortOrderUpdate(
 				targetPath,
 				above,
 				targetGroupKey,
-				cleanGroupBy,
+				groupDropPlan.cleanGroupBy,
 				draggedPath,
 				this.plugin,
 				{
 					taskInfoCache: this.taskInfoCache,
-					visibleTaskPaths: targetVisiblePaths ?? this.getVisibleSortScopePaths(targetGroupKey),
+					visibleTaskPaths:
+						targetVisiblePaths ?? this.getVisibleSortScopePaths(targetGroupKey),
 					candidateTaskPaths: this.getCandidateSortScopePaths(targetGroupKey),
 				}
 			);
@@ -934,7 +1408,7 @@ export class TaskListView extends BasesViewBase {
 			}
 
 			// Determine if we need to write anything
-			const needsWrite = needsGroupUpdate || sortOrderPlan !== null;
+			const needsWrite = groupDropPlan.needsGroupUpdate || sortOrderPlan !== null;
 			if (!needsWrite) {
 				this.debouncedRefresh();
 				return;
@@ -948,154 +1422,80 @@ export class TaskListView extends BasesViewBase {
 
 			const sortOrderField = this.plugin.settings.fieldMapping.sortOrder;
 
-			await applySortOrderPlan(draggedPath, sortOrderPlan, this.plugin, { includeDragged: false });
+			await applySortOrderPlan(draggedPath, sortOrderPlan, this.plugin, {
+				includeDragged: false,
+			});
 
 			// Single atomic write: group property + sort_order + derivative fields
 			await this.plugin.app.fileManager.processFrontMatter(file, (fm) => {
-				if (needsGroupUpdate) {
-					const frontmatterKey = groupByPropertyId!.replace(/^(note\.|file\.|task\.)/, "");
-					if (isListGrouping) {
-						let currentValue = fm[frontmatterKey];
-						if (!Array.isArray(currentValue)) {
-							currentValue = currentValue ? [currentValue] : [];
-						}
-						const newValue = currentValue.filter((value: string) => value !== sourceGroupKey);
-						if (
-							normalizedTargetGroupKey !== null &&
-							!newValue.includes(normalizedTargetGroupKey)
-						) {
-							newValue.push(normalizedTargetGroupKey);
-						}
-						if (newValue.length > 0) {
-							fm[frontmatterKey] = newValue;
-						} else {
-							delete fm[frontmatterKey];
-						}
-					} else if (normalizedTargetGroupKey === null) {
-						delete fm[frontmatterKey];
-					} else {
-						fm[frontmatterKey] = normalizedTargetGroupKey;
-					}
-
-					// Derivative writes for status changes (completedDate + dateModified)
-					if (groupByTaskProp === "status" && normalizedTargetGroupKey !== null) {
-						const task = this.taskInfoCache.get(draggedPath);
-						const isRecurring = !!(task?.recurrence);
+				applyTaskListDropFrontmatterMutation({
+					frontmatter: fm,
+					plan: groupDropPlan,
+					sortOrderField,
+					sortOrder: sortOrderPlan.sortOrder,
+					isRecurring: !!this.taskInfoCache.get(draggedPath)?.recurrence,
+					dateModifiedField: this.plugin.fieldMapper.toUserField("dateModified"),
+					coerceGroupKeyForFrontmatter: (property, groupKey) =>
+						this.coerceGroupKeyForFrontmatter(property, groupKey),
+					updateCompletedDateInFrontmatter: (frontmatter, status, isRecurring) =>
 						this.plugin.taskService.updateCompletedDateInFrontmatter(
-							fm,
-							normalizedTargetGroupKey,
+							frontmatter,
+							status,
 							isRecurring
-						);
-						const dateModifiedField = this.plugin.fieldMapper.toUserField("dateModified");
-						fm[dateModifiedField] = getCurrentTimestamp();
-					}
-				}
-				if (sortOrderPlan.sortOrder !== null) {
-					fm[sortOrderField] = sortOrderPlan.sortOrder;
-				}
+						),
+					getTimestamp: getCurrentTimestamp,
+				});
 			});
 
 			// Fire post-write side effects for known TaskInfo property changes
-			if (needsGroupUpdate && groupByTaskProp) {
+			if (groupDropPlan.needsGroupUpdate && groupDropPlan.groupByTaskProp) {
 				try {
-					const originalTask = this.taskInfoCache.get(draggedPath) ??
-						await this.plugin.cacheManager.getTaskInfo(draggedPath);
+					const originalTask =
+						this.taskInfoCache.get(draggedPath) ??
+						(await this.plugin.cacheManager.getTaskInfo(draggedPath));
 					if (originalTask) {
-						const updatedTask = { ...originalTask } as TaskInfo;
-						if (isListGrouping) {
-							const currentValues = Array.isArray((originalTask as any)[groupByTaskProp])
-								? [...(originalTask as any)[groupByTaskProp]]
-								: (originalTask as any)[groupByTaskProp]
-									? [String((originalTask as any)[groupByTaskProp])]
-									: [];
-							const nextValues = currentValues.filter((value: string) => value !== sourceGroupKey);
-							if (
-								normalizedTargetGroupKey !== null &&
-								!nextValues.includes(normalizedTargetGroupKey)
-							) {
-								nextValues.push(normalizedTargetGroupKey);
-							}
-							(updatedTask as any)[groupByTaskProp] = nextValues;
-						} else {
-							(updatedTask as any)[groupByTaskProp] = normalizedTargetGroupKey;
+						const updatedTask = buildTaskListDropSideEffectTask(originalTask, {
+							plan: groupDropPlan,
+							isCompletedStatus: (status) =>
+								this.plugin.statusManager.isCompletedStatus(status),
+							getTimestamp: getCurrentTimestamp,
+							getCompletedDate: () => new Date().toISOString().split("T")[0],
+						});
+						if (updatedTask) {
+							await this.plugin.taskService.applyPropertyChangeSideEffects(
+								file,
+								originalTask,
+								updatedTask,
+								groupDropPlan.groupByTaskProp as keyof TaskInfo,
+								groupDropPlan.sourceGroupKey,
+								groupDropPlan.normalizedTargetGroupKey
+							);
 						}
-						updatedTask.dateModified = getCurrentTimestamp();
-						if (groupByTaskProp === "status" && !originalTask.recurrence) {
-							if (
-								normalizedTargetGroupKey !== null &&
-								this.plugin.statusManager.isCompletedStatus(normalizedTargetGroupKey)
-							) {
-								updatedTask.completedDate = new Date().toISOString().split("T")[0];
-							} else {
-								updatedTask.completedDate = undefined;
-							}
-						}
-						await this.plugin.taskService.applyPropertyChangeSideEffects(
-							file,
-							originalTask,
-							updatedTask,
-							groupByTaskProp as keyof TaskInfo,
-							sourceGroupKey,
-							normalizedTargetGroupKey
-						);
 					}
 				} catch (sideEffectError) {
-					console.warn("[TaskNotes][TaskListView] Side-effect error after drop:", sideEffectError);
+					tasknotesLogger.warn(
+						"[TaskNotes][TaskListView] Side-effect error after drop:",
+						{
+							category: "persistence",
+							operation: "side-effect-drop",
+							error: sideEffectError,
+						}
+					);
 				}
 			}
 
-			this.debouncedRefresh();
+			const didOptimisticallyReorder = this.applyOptimisticSortOrderResult(
+				draggedPath,
+				targetPath,
+				above,
+				targetGroupKey,
+				sourceGroupKey,
+				sortOrderPlan
+			);
+			if (!didOptimisticallyReorder) {
+				this.debouncedRefresh();
+			}
 		});
-	}
-
-	/**
-	 * Compute Bases formulas for TaskNotes items.
-	 * This ensures formulas have access to TaskNote-specific properties.
-	 */
-	private async computeFormulas(dataItems: BasesDataItem[]): Promise<void> {
-		// Access formulas through the data context
-		const ctxFormulas = (this.data as any)?.ctx?.formulas;
-		if (!ctxFormulas || typeof ctxFormulas !== "object" || dataItems.length === 0) {
-			return;
-		}
-
-		for (let i = 0; i < dataItems.length; i++) {
-			const item = dataItems[i];
-			const itemFormulaResults = item.basesData?.formulaResults;
-			if (!itemFormulaResults?.cachedFormulaOutputs) continue;
-
-			for (const formulaName of Object.keys(ctxFormulas)) {
-				const formula = ctxFormulas[formulaName];
-				if (formula && typeof formula.getValue === "function") {
-					try {
-						const baseData = item.basesData;
-						const taskProperties = item.properties || {};
-
-						let result;
-
-						// Temporarily merge TaskNote properties into frontmatter for formula access
-						if (baseData.frontmatter && Object.keys(taskProperties).length > 0) {
-							const originalFrontmatter = baseData.frontmatter;
-							baseData.frontmatter = {
-								...originalFrontmatter,
-								...taskProperties,
-							};
-							result = formula.getValue(baseData);
-							baseData.frontmatter = originalFrontmatter; // Restore original state
-						} else {
-							result = formula.getValue(baseData);
-						}
-
-						// Store computed result for TaskCard rendering
-						if (result !== undefined) {
-							itemFormulaResults.cachedFormulaOutputs[formulaName] = result;
-						}
-					} catch (e) {
-						// Formulas may fail for various reasons - this is expected
-					}
-				}
-			}
-		}
 	}
 
 	private async renderFlat(taskNotes: TaskInfo[]): Promise<void> {
@@ -1148,7 +1548,7 @@ export class TaskListView extends BasesViewBase {
 	private async renderFlatVirtual(
 		taskNotes: TaskInfo[],
 		visibleProperties: string[] | undefined,
-		cardOptions: any
+		cardOptions: TaskCardOptions
 	): Promise<void> {
 		if (!this.itemsContainer) return;
 		this.taskGroupKeys.clear(); // No groups in flat mode
@@ -1156,20 +1556,24 @@ export class TaskListView extends BasesViewBase {
 
 		if (!this.virtualScroller) {
 			// Initialize virtual scroller with automatic height calculation
-			this.virtualScroller = new VirtualScroller<TaskInfo>({
+			this.resetVirtualScrollerIfCardRenderChanged(
+				this.buildCardRenderSignature(visibleProperties, cardOptions)
+			);
+			this.virtualScroller = new VirtualScroller<TaskListVirtualItem>({
 				container: this.itemsContainer,
 				items: taskNotes,
 				// itemHeight omitted - will be calculated automatically from sample
 				overscan: 5,
-				renderItem: (taskInfo: TaskInfo, index: number) => {
+				renderItem: (item: TaskListVirtualItem) => {
+					if ("type" in item) {
+						throw new Error("Unexpected grouped item in flat renderer");
+					}
+					const taskInfo = item;
 					// Create card using lazy mode
-					const card = createTaskCard(taskInfo, this.plugin, visibleProperties, cardOptions);
+					const card = createTaskCard(item, this.plugin, visibleProperties, cardOptions);
 
 					// Attach drag handlers for sort_order reordering
-					if (isSortOrderInSortConfig(this.dataAdapter, this.plugin.settings.fieldMapping.sortOrder)) {
-						card.setAttribute("draggable", "true");
-						this.setupCardDragHandlers(card, taskInfo, null);
-					}
+					this.configureCardForManualReordering(card, taskInfo, null);
 
 					// Cache task info for event handlers
 					this.taskInfoCache.set(taskInfo.path, taskInfo);
@@ -1177,32 +1581,52 @@ export class TaskListView extends BasesViewBase {
 
 					return card;
 				},
-				getItemKey: (taskInfo: TaskInfo) => taskInfo.path,
+				getItemKey: (item) => {
+					if ("type" in item) {
+						return `grouped-${item.groupKey}`;
+					}
+					return item.path;
+				},
 			});
 
 			// Force recalculation after DOM settles
-			setTimeout(() => {
+			window.setTimeout(() => {
 				this.virtualScroller?.recalculate();
 			}, 0);
 		} else {
 			// Update existing virtual scroller with new items
+			this.resetVirtualScrollerIfCardRenderChanged(
+				this.buildCardRenderSignature(visibleProperties, cardOptions)
+			);
+			if (!this.virtualScroller) {
+				await this.renderFlatVirtual(taskNotes, visibleProperties, cardOptions);
+				return;
+			}
 			this.virtualScroller.updateItems(taskNotes);
 		}
 
+		this.lastVirtualItems = taskNotes;
 		this.lastFlatPaths = taskNotes.map((task) => task.path);
+		this.lastCardRenderSignature = this.buildCardRenderSignature(
+			visibleProperties,
+			cardOptions
+		);
 	}
 
 	private async renderFlatNormal(
 		taskNotes: TaskInfo[],
 		visibleProperties: string[] | undefined,
-		cardOptions: any
+		cardOptions: TaskCardOptions
 	): Promise<void> {
 		if (!this.itemsContainer) return;
+		this.lastVirtualItems = [];
 		this.taskGroupKeys.clear(); // No groups in flat mode
 		this.setSortScopePaths([[null, taskNotes.map((task) => task.path)]]);
 
 		const seenPaths = new Set<string>();
 		const orderChanged = !this.arePathArraysEqual(taskNotes, this.lastFlatPaths);
+		const cardRenderSignature = this.buildCardRenderSignature(visibleProperties, cardOptions);
+		const cardRenderChanged = cardRenderSignature !== this.lastCardRenderSignature;
 
 		if (orderChanged) {
 			this.itemsContainer.empty();
@@ -1213,7 +1637,7 @@ export class TaskListView extends BasesViewBase {
 			let cardEl = orderChanged ? null : this.currentTaskElements.get(taskInfo.path) || null;
 			const signature = this.buildTaskSignature(taskInfo);
 			const previousSignature = this.lastTaskSignatures.get(taskInfo.path);
-			const needsUpdate = signature !== previousSignature || !cardEl;
+			const needsUpdate = cardRenderChanged || signature !== previousSignature || !cardEl;
 
 			if (!cardEl || needsUpdate) {
 				const newCard = createTaskCard(
@@ -1228,17 +1652,15 @@ export class TaskListView extends BasesViewBase {
 				cardEl = newCard;
 			}
 
-			if (!cardEl!.isConnected) {
-				this.itemsContainer!.appendChild(cardEl!);
+			if (!cardEl.isConnected) {
+				this.itemsContainer.appendChild(cardEl);
 			}
 
-			// Attach drag handlers when the card was (re)created
-			if (needsUpdate && isSortOrderInSortConfig(this.dataAdapter, this.plugin.settings.fieldMapping.sortOrder)) {
-				cardEl!.setAttribute("draggable", "true");
-				this.setupCardDragHandlers(cardEl!, taskInfo, null);
+			if (needsUpdate) {
+				this.configureCardForManualReordering(cardEl, taskInfo, null);
 			}
 
-			this.currentTaskElements.set(taskInfo.path, cardEl!);
+			this.currentTaskElements.set(taskInfo.path, cardEl);
 			this.taskInfoCache.set(taskInfo.path, taskInfo);
 			this.lastTaskSignatures.set(taskInfo.path, signature);
 			seenPaths.add(taskInfo.path);
@@ -1253,7 +1675,7 @@ export class TaskListView extends BasesViewBase {
 					// Clean up related state in the same pass
 					const timeout = this.clickTimeouts.get(path);
 					if (timeout) {
-						clearTimeout(timeout);
+						window.clearTimeout(timeout);
 						this.clickTimeouts.delete(path);
 					}
 					this.taskInfoCache.delete(path);
@@ -1263,84 +1685,7 @@ export class TaskListView extends BasesViewBase {
 		}
 
 		this.lastFlatPaths = taskNotes.map((task) => task.path);
-	}
-
-	/**
-	 * Build flattened list of render items (headers + tasks) for grouped view
-	 * Shared between renderGrouped() and refreshGroupedView()
-	 */
-	private buildGroupedRenderItems(groups: any[], taskNotes: TaskInfo[]): any[] {
-		type RenderItem =
-			| { type: 'primary-header'; groupKey: string; groupTitle: string; taskCount: number; groupEntries: any[]; isCollapsed: boolean }
-			| { type: 'sub-header'; groupKey: string; subGroupKey: string; subGroupTitle: string; taskCount: number; isCollapsed: boolean; parentKey: string }
-			| { type: 'task'; task: TaskInfo; groupKey: string; subGroupKey?: string };
-
-		const items: RenderItem[] = [];
-
-		// Build property map for sub-grouping if needed
-		const pathToProps = this.subGroupPropertyId ? this.buildPathToPropsMap() : new Map();
-
-		for (const group of groups) {
-			const primaryKey = this.dataAdapter.convertGroupKeyToString(group.key);
-			const groupPaths = new Set(group.entries.map((e: any) => e.file.path));
-			const groupTasks = taskNotes.filter((t) => groupPaths.has(t.path));
-
-			// Skip groups with no matching tasks (e.g., after search filtering)
-			if (groupTasks.length === 0) continue;
-
-			const isPrimaryCollapsed = this.collapsedGroups.has(primaryKey);
-
-			// Add primary header
-			items.push({
-				type: 'primary-header',
-				groupKey: primaryKey,
-				groupTitle: primaryKey,
-				taskCount: groupTasks.length,
-				groupEntries: group.entries,
-				isCollapsed: isPrimaryCollapsed
-			});
-
-			// If primary group is not collapsed, add sub-groups or tasks
-			if (!isPrimaryCollapsed) {
-				if (this.subGroupPropertyId) {
-					// Sub-grouping enabled: create nested structure
-					const subGroups = this.groupTasksBySubProperty(groupTasks, this.subGroupPropertyId, pathToProps);
-
-					for (const [subKey, subTasks] of subGroups) {
-						// Filter out empty sub-groups
-						if (subTasks.length === 0) continue;
-
-						const compoundKey = `${primaryKey}:${subKey}`;
-						const isSubCollapsed = this.collapsedSubGroups.has(compoundKey);
-
-						// Add sub-header
-						items.push({
-							type: 'sub-header',
-							groupKey: primaryKey,
-							subGroupKey: subKey,
-							subGroupTitle: subKey,
-							taskCount: subTasks.length,
-							isCollapsed: isSubCollapsed,
-							parentKey: primaryKey
-						});
-
-						// Add tasks if sub-group is not collapsed
-						if (!isSubCollapsed) {
-							for (const task of subTasks) {
-								items.push({ type: 'task', task, groupKey: primaryKey, subGroupKey: subKey });
-							}
-						}
-					}
-				} else {
-					// No sub-grouping: add tasks directly
-					for (const task of groupTasks) {
-						items.push({ type: 'task', task, groupKey: primaryKey });
-					}
-				}
-			}
-		}
-
-		return items;
+		this.lastCardRenderSignature = cardRenderSignature;
 	}
 
 	/**
@@ -1370,46 +1715,29 @@ export class TaskListView extends BasesViewBase {
 		const cardOptions = this.getCardOptions(targetDate);
 
 		// Group tasks by sub-property
-		const pathToProps = this.buildPathToPropsMap();
-		const groupedTasks = this.groupTasksBySubProperty(filteredTasks, this.subGroupPropertyId!, pathToProps);
-		const allGroupedTasks = this.groupTasksBySubProperty(taskNotes, this.subGroupPropertyId!, pathToProps);
-		this.setSortScopeCandidatePaths(this.buildSubPropertyScopePaths(allGroupedTasks));
+		const pathToProps = buildTaskListPathProperties(this.dataAdapter.extractDataItems());
+		const groupedTasks = groupTasksByTaskListSubProperty(
+			filteredTasks,
+			this.subGroupPropertyId!,
+			pathToProps
+		);
+		const allGroupedTasks = groupTasksByTaskListSubProperty(
+			taskNotes,
+			this.subGroupPropertyId!,
+			pathToProps
+		);
+		this.setSortScopeCandidatePaths(buildTaskListSubPropertyScopePaths(allGroupedTasks));
+		this.applyGroupingSnapshot(this.createSubPropertyHierarchySnapshot(groupedTasks));
 
 		// Build flat items array (treat sub-groups as primary groups)
-		type RenderItem =
-			| { type: 'primary-header'; groupKey: string; groupTitle: string; taskCount: number; groupEntries: any[]; isCollapsed: boolean }
-			| { type: 'task'; task: TaskInfo; groupKey: string };
-
-		const items: RenderItem[] = [];
-		for (const [groupKey, tasks] of groupedTasks) {
-			// Skip empty groups
-			if (tasks.length === 0) continue;
-
-			const isCollapsed = this.collapsedGroups.has(groupKey);
-
-			items.push({
-				type: 'primary-header',
-				groupKey,
-				groupTitle: groupKey,
-				taskCount: tasks.length,
-				groupEntries: [], // No group entries from Bases
-				isCollapsed
-			});
-
-			if (!isCollapsed) {
-				for (const task of tasks) {
-					items.push({ type: 'task', task, groupKey });
-				}
-			}
-		}
+		const items = buildTaskListSubPropertyRenderItems(groupedTasks, this.collapsedGroups);
 
 		// Decide whether to use virtual scrolling
 		const shouldUseVirtualScrolling = items.length >= this.VIRTUAL_SCROLL_THRESHOLD;
 
 		// Switch rendering mode if needed
 		if (this.useVirtualScrolling && shouldUseVirtualScrolling && this.virtualScroller) {
-			this.syncGroupedDragMetadata(items);
-			this.virtualScroller.updateItems(items);
+			await this.renderGroupedVirtual(items, visibleProperties, cardOptions);
 			this.lastFlatPaths = taskNotes.map((task) => task.path);
 			return;
 		}
@@ -1440,7 +1768,7 @@ export class TaskListView extends BasesViewBase {
 
 	private async renderGrouped(taskNotes: TaskInfo[]): Promise<void> {
 		const visibleProperties = this.getVisibleProperties();
-		const groups = this.sortGroupsByStatusOrder(this.dataAdapter.getGroupedData());
+		const groups = this.dataAdapter.getGroupedData() as TaskListGroup[];
 
 		// Apply search filter
 		const filteredTasks = this.applySearchFilter(taskNotes);
@@ -1460,18 +1788,33 @@ export class TaskListView extends BasesViewBase {
 		const targetDate = createUTCDateFromLocalCalendarDate(new Date());
 		this.currentTargetDate = targetDate;
 		const cardOptions = this.getCardOptions(targetDate);
+		this.applyGroupingSnapshot(this.createGroupedHierarchySnapshot(groups, filteredTasks));
 
 		// Build flattened list of items using shared method
-		const items = this.buildGroupedRenderItems(groups, filteredTasks);
-		this.setSortScopeCandidatePaths(this.buildGroupedScopePaths(groups, taskNotes));
+		const pathToProps = this.subGroupPropertyId
+			? buildTaskListPathProperties(this.dataAdapter.extractDataItems())
+			: new Map<string, Record<string, unknown>>();
+		const items = buildTaskListGroupedRenderItems({
+			groups,
+			taskNotes: filteredTasks,
+			subGroupPropertyId: this.subGroupPropertyId,
+			pathToProps,
+			collapsedGroups: this.collapsedGroups,
+			collapsedSubGroups: this.collapsedSubGroups,
+			convertGroupKeyToString: (key) => this.dataAdapter.convertGroupKeyToString(key),
+		});
+		this.setSortScopeCandidatePaths(
+			buildTaskListGroupedScopePaths(groups, taskNotes, (key) =>
+				this.dataAdapter.convertGroupKeyToString(key)
+			)
+		);
 
 		// Use virtual scrolling if we have many items
 		const shouldUseVirtualScrolling = items.length >= this.VIRTUAL_SCROLL_THRESHOLD;
 
 		// If already using virtual scrolling and still need it, just update items
 		if (this.useVirtualScrolling && shouldUseVirtualScrolling && this.virtualScroller) {
-			this.syncGroupedDragMetadata(items);
-			this.virtualScroller.updateItems(items);
+			await this.renderGroupedVirtual(items, visibleProperties, cardOptions);
 			this.lastFlatPaths = taskNotes.map((task) => task.path);
 			return;
 		}
@@ -1501,38 +1844,49 @@ export class TaskListView extends BasesViewBase {
 	}
 
 	private async renderGroupedVirtual(
-		items: any[],
+		items: TaskListRenderItem[],
 		visibleProperties: string[] | undefined,
-		cardOptions: any
+		cardOptions: TaskCardOptions
 	): Promise<void> {
 		// Populate group key lookup for cross-group drag detection
 		this.syncGroupedDragMetadata(items);
 
 		if (!this.virtualScroller) {
-			this.virtualScroller = new VirtualScroller<any>({
+			this.virtualScroller = new VirtualScroller<TaskListVirtualItem>({
 				container: this.itemsContainer!,
 				items: items,
 				// itemHeight omitted - automatically calculated from sample (headers + cards)
 				overscan: 5,
-				renderItem: (item: any) => {
-					if (item.type === 'primary-header' || item.type === 'sub-header') {
+				renderItem: (item) => {
+					if (!("type" in item)) {
+						throw new Error("Unexpected flat task item in grouped renderer");
+					}
+					if (item.type === "primary-header" || item.type === "sub-header") {
 						return this.createGroupHeader(item);
 					} else {
-						const cardEl = createTaskCard(item.task, this.plugin, visibleProperties, cardOptions);
+						const cardEl = createTaskCard(
+							item.task,
+							this.plugin,
+							visibleProperties,
+							cardOptions
+						);
 						// Attach drag handlers for sort_order reordering
-						if (isSortOrderInSortConfig(this.dataAdapter, this.plugin.settings.fieldMapping.sortOrder)) {
-							cardEl.setAttribute("draggable", "true");
-							this.setupCardDragHandlers(cardEl, item.task, item.groupKey);
-						}
+						this.configureCardForManualReordering(cardEl, item.task, item.groupKey);
 						this.taskInfoCache.set(item.task.path, item.task);
-						this.lastTaskSignatures.set(item.task.path, this.buildTaskSignature(item.task));
+						this.lastTaskSignatures.set(
+							item.task.path,
+							this.buildTaskSignature(item.task)
+						);
 						return cardEl;
 					}
 				},
-				getItemKey: (item: any) => {
-					if (item.type === 'primary-header') {
+				getItemKey: (item) => {
+					if (!("type" in item)) {
+						return item.path;
+					}
+					if (item.type === "primary-header") {
 						return `primary-${item.groupKey}`;
-					} else if (item.type === 'sub-header') {
+					} else if (item.type === "sub-header") {
 						return `sub-${item.groupKey}:${item.subGroupKey}`;
 					} else {
 						return item.task.path;
@@ -1540,41 +1894,60 @@ export class TaskListView extends BasesViewBase {
 				},
 			});
 
-			setTimeout(() => {
+			window.setTimeout(() => {
 				this.virtualScroller?.recalculate();
 			}, 0);
 		} else {
+			this.resetVirtualScrollerIfCardRenderChanged(
+				this.buildCardRenderSignature(visibleProperties, cardOptions)
+			);
+			if (!this.virtualScroller) {
+				await this.renderGroupedVirtual(items, visibleProperties, cardOptions);
+				return;
+			}
 			this.virtualScroller.updateItems(items);
 		}
+		this.lastVirtualItems = items;
+		this.lastCardRenderSignature = this.buildCardRenderSignature(
+			visibleProperties,
+			cardOptions
+		);
 	}
 
 	private async renderGroupedNormal(
-		items: any[],
+		items: TaskListRenderItem[],
 		visibleProperties: string[] | undefined,
-		cardOptions: any
+		cardOptions: TaskCardOptions
 	): Promise<void> {
+		this.lastVirtualItems = [];
 		// Populate group key lookup for cross-group drag detection
 		this.syncGroupedDragMetadata(items);
 
 		for (const item of items) {
-			if (item.type === 'primary-header' || item.type === 'sub-header') {
+			if (item.type === "primary-header" || item.type === "sub-header") {
 				const headerEl = this.createGroupHeader(item);
 				this.itemsContainer!.appendChild(headerEl);
 			} else {
-				const cardEl = createTaskCard(item.task, this.plugin, visibleProperties, cardOptions);
-				if (isSortOrderInSortConfig(this.dataAdapter, this.plugin.settings.fieldMapping.sortOrder)) {
-					cardEl.setAttribute("draggable", "true");
-					this.setupCardDragHandlers(cardEl, item.task, item.groupKey);
-				}
+				const cardEl = createTaskCard(
+					item.task,
+					this.plugin,
+					visibleProperties,
+					cardOptions
+				);
+				this.configureCardForManualReordering(cardEl, item.task, item.groupKey);
 				this.itemsContainer!.appendChild(cardEl);
 				this.currentTaskElements.set(item.task.path, cardEl);
 				this.taskInfoCache.set(item.task.path, item.task);
 				this.lastTaskSignatures.set(item.task.path, this.buildTaskSignature(item.task));
 			}
 		}
+		this.lastCardRenderSignature = this.buildCardRenderSignature(
+			visibleProperties,
+			cardOptions
+		);
 	}
 
-	private createGroupHeader(headerItem: any): HTMLElement {
+	private createGroupHeader(headerItem: TaskListHeaderItem): HTMLElement {
 		// Use correct document for pop-out window support
 		const doc = this.containerEl.ownerDocument;
 
@@ -1582,15 +1955,18 @@ export class TaskListView extends BasesViewBase {
 		groupHeader.className = "task-section task-group";
 
 		// Determine header level and set appropriate data attributes
-		const isSubHeader = headerItem.type === 'sub-header';
-		const level = isSubHeader ? 'sub' : 'primary';
+		const isSubHeader = headerItem.type === "sub-header";
+		const level = isSubHeader ? "sub" : "primary";
 		groupHeader.dataset.level = level;
+		const groupKey = isSubHeader
+			? `${headerItem.groupKey}:${headerItem.subGroupKey}`
+			: headerItem.groupKey;
 
 		if (isSubHeader) {
-			groupHeader.dataset.groupKey = `${headerItem.groupKey}:${headerItem.subGroupKey}`;
+			groupHeader.dataset.groupKey = groupKey;
 			groupHeader.dataset.parentKey = headerItem.parentKey;
 		} else {
-			groupHeader.dataset.groupKey = headerItem.groupKey;
+			groupHeader.dataset.groupKey = groupKey;
 		}
 
 		// Apply collapsed state
@@ -1605,9 +1981,10 @@ export class TaskListView extends BasesViewBase {
 		// Add toggle button
 		const toggleBtn = doc.createElement("button");
 		toggleBtn.className = "task-group-toggle";
+		toggleBtn.type = "button";
 		toggleBtn.setAttribute("aria-label", "Toggle group");
 		toggleBtn.setAttribute("aria-expanded", String(!headerItem.isCollapsed));
-		toggleBtn.dataset.groupKey = groupHeader.dataset.groupKey!;
+		toggleBtn.dataset.groupKey = groupKey;
 		headerElement.appendChild(toggleBtn);
 
 		// Add chevron icon
@@ -1653,6 +2030,11 @@ export class TaskListView extends BasesViewBase {
 					visibleProperties,
 					this.getCardOptions(this.currentTargetDate)
 				);
+				this.configureCardForManualReordering(
+					replacement,
+					task,
+					this.taskGroupKeys.get(task.path) ?? null
+				);
 				existingElement.replaceWith(replacement);
 				replacement.classList.add("task-card--updated");
 				// Use correct window for pop-out window support
@@ -1672,8 +2054,32 @@ export class TaskListView extends BasesViewBase {
 		const doc = this.containerEl.ownerDocument;
 		const emptyEl = doc.createElement("div");
 		emptyEl.className = "tn-bases-empty";
-		emptyEl.style.cssText = "padding: 20px; text-align: center; color: #666;";
-		emptyEl.textContent = "No TaskNotes tasks found for this Base.";
+		emptyEl.classList.remove(
+			"tn-static-color-var-color-accent-d2cad743",
+			"tn-static-color-var-text-accent-65b47ee3",
+			"tn-static-color-var-text-muted-5872de20",
+			"tn-static-color-var-text-on-accent-f3e1679d",
+			"tn-static-color-var-text-warning-783d5f03",
+			"tn-static-color-var-tn-text-muted-a90fb6f3",
+			"tn-static-color-white-0a43e56a",
+			"tn-static-cursor-pointer-2723efcc",
+			"tn-static-font-size-12px-65574819",
+			"tn-static-font-weight-bold-0fe8c30d",
+			"tn-static-font-weight-bold-e0b452bd",
+			"tn-static-margin-2px-0-edce9b14",
+			"tn-static-margin-8px-0-0-0-a2eb8382",
+			"tn-static-padding-0-16px-16px-16px-f1aa998c",
+			"tn-static-padding-0-41d7d7e2",
+			"tn-static-padding-12px-43bef435",
+			"tn-static-padding-16px-287f770e",
+			"tn-static-padding-20px-769fed37",
+			"tn-static-padding-20px-ebe8e48c",
+			"tn-static-padding-2px-8px-c8eea84a",
+			"tn-static-padding-2rem-42aa6d9c",
+			"tn-static-text-align-center-91a87015"
+		);
+		emptyEl.classList.add("tn-static-padding-20px-7a035d95");
+		emptyEl.textContent = "No tasknotes tasks found for this base.";
 		this.itemsContainer!.appendChild(emptyEl);
 	}
 
@@ -1682,8 +2088,36 @@ export class TaskListView extends BasesViewBase {
 		const doc = this.containerEl.ownerDocument;
 		const errorEl = doc.createElement("div");
 		errorEl.className = "tn-bases-error";
-		errorEl.style.cssText =
-			"padding: 20px; color: #d73a49; background: #ffeaea; border-radius: 4px; margin: 10px 0;";
+		errorEl.classList.remove(
+			"tn-static-border-radius-4px-c290c56e",
+			"tn-static-border-radius-6px-0dc8408c",
+			"tn-static-color-var-color-accent-d2cad743",
+			"tn-static-color-var-text-accent-65b47ee3",
+			"tn-static-color-var-text-muted-5872de20",
+			"tn-static-color-var-text-on-accent-f3e1679d",
+			"tn-static-color-var-text-warning-783d5f03",
+			"tn-static-color-var-tn-text-muted-a90fb6f3",
+			"tn-static-color-white-0a43e56a",
+			"tn-static-cursor-pointer-2723efcc",
+			"tn-static-font-size-12px-65574819",
+			"tn-static-font-weight-bold-0fe8c30d",
+			"tn-static-font-weight-bold-e0b452bd",
+			"tn-static-margin-0-11696618",
+			"tn-static-margin-0-auto-266e9b04",
+			"tn-static-margin-0-db0d5f36",
+			"tn-static-margin-0-var-size-4-2-77f7dc08",
+			"tn-static-margin-2px-0-edce9b14",
+			"tn-static-margin-8px-0-0-0-a2eb8382",
+			"tn-static-padding-0-16px-16px-16px-f1aa998c",
+			"tn-static-padding-0-41d7d7e2",
+			"tn-static-padding-12px-43bef435",
+			"tn-static-padding-16px-287f770e",
+			"tn-static-padding-20px-769fed37",
+			"tn-static-padding-20px-7a035d95",
+			"tn-static-padding-2px-8px-c8eea84a",
+			"tn-static-padding-2rem-42aa6d9c"
+		);
+		errorEl.classList.add("tn-static-padding-20px-ebe8e48c");
 		errorEl.textContent = `Error loading tasks: ${error.message || "Unknown error"}`;
 		this.itemsContainer!.appendChild(errorEl);
 	}
@@ -1724,6 +2158,9 @@ export class TaskListView extends BasesViewBase {
 		this.useVirtualScrolling = false;
 		this.collapsedGroups.clear();
 		this.collapsedSubGroups.clear();
+		this.clearGroupingSnapshot();
+		this.initializedPrimaryGroupKeys.clear();
+		this.initializedSubGroupKeys.clear();
 		this.taskGroupKeys.clear();
 		this.sortScopeTaskPaths.clear();
 	}
@@ -1732,7 +2169,7 @@ export class TaskListView extends BasesViewBase {
 	 * Get ephemeral state to preserve across view reloads.
 	 * Saves scroll position, collapsed groups, and collapsed sub-groups.
 	 */
-	getEphemeralState(): any {
+	getEphemeralState(): unknown {
 		return {
 			scrollTop: this.rootElement?.scrollTop || 0,
 			collapsedGroups: Array.from(this.collapsedGroups),
@@ -1744,25 +2181,37 @@ export class TaskListView extends BasesViewBase {
 	 * Restore ephemeral state after view reload.
 	 * Restores scroll position, collapsed groups, and collapsed sub-groups.
 	 */
-	setEphemeralState(state: any): void {
-		if (!state) return;
+	setEphemeralState(state: unknown): void {
+		if (!isTaskListEphemeralState(state)) return;
+
+		let restoredCollapsedState = false;
 
 		// Restore collapsed groups immediately
 		if (state.collapsedGroups && Array.isArray(state.collapsedGroups)) {
-			this.collapsedGroups = new Set(state.collapsedGroups);
+			const filtered = state.collapsedGroups.filter(
+				(value): value is string => typeof value === "string"
+			);
+			this.collapsedGroups = new Set(filtered);
+			restoredCollapsedState = restoredCollapsedState || filtered.length > 0;
 		}
 
 		// Restore collapsed sub-groups immediately
 		if (state.collapsedSubGroups && Array.isArray(state.collapsedSubGroups)) {
-			this.collapsedSubGroups = new Set(state.collapsedSubGroups);
+			const filtered = state.collapsedSubGroups.filter(
+				(value): value is string => typeof value === "string"
+			);
+			this.collapsedSubGroups = new Set(filtered);
+			restoredCollapsedState = restoredCollapsedState || filtered.length > 0;
 		}
+		this.deferCollapseDefaultForNextSnapshot = restoredCollapsedState;
 
 		// Restore scroll position after render completes
-		if (state.scrollTop !== undefined && this.rootElement) {
+		if (typeof state.scrollTop === "number" && this.rootElement) {
+			const scrollTop = state.scrollTop;
 			// Use requestAnimationFrame to ensure DOM is ready
-			requestAnimationFrame(() => {
+			window.requestAnimationFrame(() => {
 				if (this.rootElement && this.rootElement.isConnected) {
-					this.rootElement.scrollTop = state.scrollTop;
+					this.rootElement.scrollTop = scrollTop;
 				}
 			});
 		}
@@ -1784,25 +2233,32 @@ export class TaskListView extends BasesViewBase {
 		this.sortScopeTaskPaths.clear();
 	}
 
-	private getCardOptions(targetDate: Date) {
+	private getCardOptions(targetDate: Date): TaskCardOptions {
 		return this.buildTaskCardOptions({
 			targetDate,
 			expandedRelationshipFilterMode: this.expandedRelationshipFilterMode,
+			resolveExpandedRelationshipFilterMode: (): "inherit" | "show-all" =>
+				normalizeExpandedRelationshipFilterMode(
+					this.config?.get("expandedRelationshipFilterMode")
+				),
 			expandedRelationshipTaskPaths: this.currentVisibleTaskPaths,
+			expandedRelationshipTaskOrder: this.currentVisibleTaskOrder,
 		});
 	}
 
 	private setCurrentVisibleTaskPaths(tasks: TaskInfo[]): void {
 		this.currentVisibleTaskPaths.clear();
-		for (const task of tasks) {
+		this.currentVisibleTaskOrder.clear();
+		tasks.forEach((task, index) => {
 			this.currentVisibleTaskPaths.add(task.path);
-		}
+			this.currentVisibleTaskOrder.set(task.path, index);
+		});
 	}
 
 	private clearClickTimeouts(): void {
 		for (const timeout of this.clickTimeouts.values()) {
 			if (timeout) {
-				clearTimeout(timeout);
+				window.clearTimeout(timeout);
 			}
 		}
 		this.clickTimeouts.clear();
@@ -1860,24 +2316,76 @@ export class TaskListView extends BasesViewBase {
 		// This prevents double-firing when clicking on tasks
 	};
 
-	private async handleGroupToggle(groupKey: string): Promise<void> {
-		// Detect if this is a sub-group toggle (compound key contains colon)
-		const isSubGroup = groupKey.includes(':');
+	private isSubGroupKey(groupKey: string): boolean {
+		return groupKey.includes(":");
+	}
 
-		if (isSubGroup) {
-			// Toggle sub-group collapsed state
-			if (this.collapsedSubGroups.has(groupKey)) {
-				this.collapsedSubGroups.delete(groupKey);
-			} else {
-				this.collapsedSubGroups.add(groupKey);
-			}
+	private setSetEntry(set: Set<string>, key: string, collapsed: boolean): void {
+		if (collapsed) {
+			set.add(key);
+			return;
+		}
+
+		set.delete(key);
+	}
+
+	private getCurrentSubGroupKeys(): string[] {
+		const keys: string[] = [];
+		for (const subGroupKeys of this.currentSubGroupKeysByParent.values()) {
+			keys.push(...subGroupKeys);
+		}
+		return keys;
+	}
+
+	/**
+	 * Set collapsed state for all subgroups within a specific primary group,
+	 * without affecting the primary group itself.
+	 */
+	private async setSubGroupsCollapsed(groupKey: string, collapsed: boolean): Promise<void> {
+		for (const subGroupKey of this.currentSubGroupKeysByParent.get(groupKey) || []) {
+			this.setSetEntry(this.collapsedSubGroups, subGroupKey, collapsed);
+		}
+
+		if (this.lastRenderWasGrouped) {
+			await this.refreshGroupedView();
+		}
+	}
+
+	/**
+	 * Set collapsed state for all primary groups,
+	 * without affecting subgroups.
+	 */
+	private async setAllPrimaryGroupsCollapsed(collapsed: boolean): Promise<void> {
+		for (const groupKey of this.currentPrimaryGroupKeys) {
+			this.setSetEntry(this.collapsedGroups, groupKey, collapsed);
+		}
+
+		if (this.lastRenderWasGrouped) {
+			await this.refreshGroupedView();
+		}
+	}
+
+	/**
+	 * Set collapsed state for all primary groups and all subgroups.
+	 */
+	private async setAllGroupsAndSubGroupsCollapsed(collapsed: boolean): Promise<void> {
+		for (const groupKey of this.currentPrimaryGroupKeys) {
+			this.setSetEntry(this.collapsedGroups, groupKey, collapsed);
+		}
+		for (const subGroupKey of this.getCurrentSubGroupKeys()) {
+			this.setSetEntry(this.collapsedSubGroups, subGroupKey, collapsed);
+		}
+
+		if (this.lastRenderWasGrouped) {
+			await this.refreshGroupedView();
+		}
+	}
+
+	private async handleGroupToggle(groupKey: string): Promise<void> {
+		if (this.isSubGroupKey(groupKey)) {
+			this.setSetEntry(this.collapsedSubGroups, groupKey, !this.collapsedSubGroups.has(groupKey));
 		} else {
-			// Toggle primary group collapsed state
-			if (this.collapsedGroups.has(groupKey)) {
-				this.collapsedGroups.delete(groupKey);
-			} else {
-				this.collapsedGroups.add(groupKey);
-			}
+			this.setSetEntry(this.collapsedGroups, groupKey, !this.collapsedGroups.has(groupKey));
 		}
 
 		// Rebuild items and update virtual scroller without full re-render
@@ -1890,15 +2398,42 @@ export class TaskListView extends BasesViewBase {
 		if (!this.data?.data) return;
 
 		const dataItems = this.dataAdapter.extractDataItems();
-		await this.computeFormulas(dataItems);
+		computeBasesFormulas(this.data, dataItems);
 		const taskNotes = await identifyTaskNotesFromBasesData(dataItems, this.plugin);
-		const groups = this.sortGroupsByStatusOrder(this.dataAdapter.getGroupedData());
+		const filteredTasks = this.applySearchFilter(taskNotes);
+		this.setCurrentVisibleTaskPaths(filteredTasks);
 
-		// Build flattened list of items using shared method
-		const items = this.buildGroupedRenderItems(groups, taskNotes);
+		const pathToProps = this.subGroupPropertyId
+			? buildTaskListPathProperties(dataItems)
+			: new Map<string, Record<string, unknown>>();
+		let items: TaskListRenderItem[];
+
+		if (!this.dataAdapter.isGrouped() && this.subGroupPropertyId) {
+			const groupedTasks = groupTasksByTaskListSubProperty(
+				filteredTasks,
+				this.subGroupPropertyId,
+				pathToProps
+			);
+			this.applyGroupingSnapshot(this.createSubPropertyHierarchySnapshot(groupedTasks));
+			items = buildTaskListSubPropertyRenderItems(groupedTasks, this.collapsedGroups);
+		} else {
+			const groups = this.dataAdapter.getGroupedData() as TaskListGroup[];
+			this.applyGroupingSnapshot(this.createGroupedHierarchySnapshot(groups, filteredTasks));
+			items = buildTaskListGroupedRenderItems({
+				groups,
+				taskNotes: filteredTasks,
+				subGroupPropertyId: this.subGroupPropertyId,
+				pathToProps,
+				collapsedGroups: this.collapsedGroups,
+				collapsedSubGroups: this.collapsedSubGroups,
+				convertGroupKeyToString: (key) =>
+					this.dataAdapter.convertGroupKeyToString(key),
+			});
+		}
 
 		// Update virtual scroller with new items
 		if (this.useVirtualScrolling && this.virtualScroller) {
+			this.syncGroupedDragMetadata(items);
 			this.virtualScroller.updateItems(items);
 		} else {
 			// If not using virtual scrolling, do full render
@@ -1972,10 +2507,19 @@ export class TaskListView extends BasesViewBase {
 				this.showReminderModal(task);
 				return;
 			case "task-context-menu":
-				await showTaskContextMenu(event, task.path, this.plugin, this.getTaskActionDate(task));
+				await showTaskContextMenu(
+					event,
+					task.path,
+					this.plugin,
+					this.getTaskActionDate(task)
+				);
 				return;
 			case "edit-date":
-				await this.openDateContextMenu(task, target.dataset.tnDateType as "due" | "scheduled" | undefined, event);
+				await this.openDateContextMenu(
+					task,
+					target.dataset.tnDateType as "due" | "scheduled" | undefined,
+					event
+				);
 				return;
 			case "filter-project-subtasks":
 				await this.filterProjectSubtasks(task);
@@ -2001,9 +2545,11 @@ export class TaskListView extends BasesViewBase {
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			console.error("[TaskNotes][TaskListView] Failed to toggle status", {
+			tasknotesLogger.error("[TaskNotes][TaskListView] Failed to toggle status", {
+				category: "persistence",
+				operation: "toggle-status",
+				details: { taskPath: task.path },
 				error: message,
-				taskPath: task.path,
 			});
 			new Notice(`Failed to toggle task status: ${message}`);
 		}
@@ -2025,13 +2571,18 @@ export class TaskListView extends BasesViewBase {
 	private showPriorityMenu(task: TaskInfo, event: MouseEvent): void {
 		const menu = new PriorityContextMenu({
 			currentValue: task.priority,
-			onSelect: async (newPriority) => {
-				try {
-					await this.plugin.updateTaskProperty(task, "priority", newPriority);
-				} catch (error) {
-					console.error("[TaskNotes][TaskListView] Failed to update priority", error);
-					new Notice("Failed to update priority");
-				}
+			onSelect: (newPriority) => {
+				void (async () => {
+					try {
+						await this.plugin.updateTaskProperty(task, "priority", newPriority);
+					} catch (error) {
+						tasknotesLogger.error(
+							"[TaskNotes][TaskListView] Failed to update priority",
+							{ category: "validation", operation: "update-priority", error: error }
+						);
+						new Notice("Failed to update priority");
+					}
+				})();
 			},
 			plugin: this.plugin,
 		});
@@ -2041,26 +2592,27 @@ export class TaskListView extends BasesViewBase {
 	private showRecurrenceMenu(task: TaskInfo, event: MouseEvent): void {
 		const menu = new RecurrenceContextMenu({
 			currentValue: typeof task.recurrence === "string" ? task.recurrence : undefined,
-			currentAnchor: task.recurrence_anchor || 'scheduled',
+			currentAnchor: task.recurrence_anchor || "scheduled",
 			scheduledDate: task.scheduled,
-			onSelect: async (newRecurrence: string | null, anchor?: 'scheduled' | 'completion') => {
-				try {
-					await this.plugin.updateTaskProperty(
-						task,
-						"recurrence",
-						newRecurrence || undefined
-					);
-					if (anchor !== undefined) {
+			onSelect: (newRecurrence: string | null, anchor?: "scheduled" | "completion") => {
+				void (async () => {
+					try {
 						await this.plugin.updateTaskProperty(
 							task,
-							"recurrence_anchor",
-							anchor
+							"recurrence",
+							newRecurrence || undefined
 						);
+						if (anchor !== undefined) {
+							await this.plugin.updateTaskProperty(task, "recurrence_anchor", anchor);
+						}
+					} catch (error) {
+						tasknotesLogger.error(
+							"[TaskNotes][TaskListView] Failed to update recurrence",
+							{ category: "validation", operation: "update-recurrence", error: error }
+						);
+						new Notice("Failed to update recurrence");
 					}
-				} catch (error) {
-					console.error("[TaskNotes][TaskListView] Failed to update recurrence", error);
-					new Notice("Failed to update recurrence");
-				}
+				})();
 			},
 			app: this.plugin.app,
 			plugin: this.plugin,
@@ -2069,17 +2621,23 @@ export class TaskListView extends BasesViewBase {
 	}
 
 	private showReminderModal(task: TaskInfo): void {
-		const modal = new ReminderModal(this.plugin.app, this.plugin, task, async (reminders) => {
-			try {
-				await this.plugin.updateTaskProperty(
-					task,
-					"reminders",
-					reminders.length > 0 ? reminders : undefined
-				);
-			} catch (error) {
-				console.error("[TaskNotes][TaskListView] Failed to update reminders", error);
-				new Notice("Failed to update reminders");
-			}
+		const modal = new ReminderModal(this.plugin.app, this.plugin, task, (reminders) => {
+			void (async () => {
+				try {
+					await this.plugin.updateTaskProperty(
+						task,
+						"reminders",
+						reminders.length > 0 ? reminders : undefined
+					);
+				} catch (error) {
+					tasknotesLogger.error("[TaskNotes][TaskListView] Failed to update reminders", {
+						category: "validation",
+						operation: "update-reminders",
+						error: error,
+					});
+					new Notice("Failed to update reminders");
+				}
+			})();
 		});
 		modal.open();
 	}
@@ -2094,27 +2652,31 @@ export class TaskListView extends BasesViewBase {
 		const menu = new DateContextMenu({
 			currentValue: getDatePart(currentValue || ""),
 			currentTime: getTimePart(currentValue || ""),
-			onSelect: async (dateValue, timeValue) => {
-				try {
-					let finalValue: string | undefined;
-					if (!dateValue) {
-						finalValue = undefined;
-					} else if (timeValue) {
-						finalValue = `${dateValue}T${timeValue}`;
-					} else {
-						finalValue = dateValue;
+			onSelect: (dateValue, timeValue) => {
+				void (async () => {
+					try {
+						let finalValue: string | undefined;
+						if (!dateValue) {
+							finalValue = undefined;
+						} else if (timeValue) {
+							finalValue = `${dateValue}T${timeValue}`;
+						} else {
+							finalValue = dateValue;
+						}
+						await this.plugin.updateTaskProperty(task, dateType, finalValue);
+					} catch (error) {
+						const message = error instanceof Error ? error.message : String(error);
+						tasknotesLogger.error("[TaskNotes][TaskListView] Failed to update date", {
+							category: "validation",
+							operation: "update-date",
+							details: { taskPath: task.path, dateType },
+							error: message,
+						});
+						new Notice(`Failed to update ${dateType} date: ${message}`);
 					}
-					await this.plugin.updateTaskProperty(task, dateType, finalValue);
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					console.error("[TaskNotes][TaskListView] Failed to update date", {
-						error: message,
-						taskPath: task.path,
-						dateType,
-					});
-					new Notice(`Failed to update ${dateType} date: ${message}`);
-				}
+				})();
 			},
+			dateRole: dateType,
 			plugin: this.plugin,
 			app: this.app || this.plugin.app,
 		});
@@ -2134,15 +2696,17 @@ export class TaskListView extends BasesViewBase {
 
 		const existingTimeout = this.clickTimeouts.get(task.path);
 		if (existingTimeout) {
-			clearTimeout(existingTimeout);
+			window.clearTimeout(existingTimeout);
 			this.clickTimeouts.delete(task.path);
 			await this.executeDoubleClickAction(task, event);
 		} else {
 			// Use correct window for pop-out window support
 			const win = this.containerEl.ownerDocument.defaultView || window;
-			const timeout = win.setTimeout(async () => {
-				this.clickTimeouts.delete(task.path);
-				await this.executeSingleClickAction(task, event);
+			const timeout = win.setTimeout(() => {
+				void (async () => {
+					this.clickTimeouts.delete(task.path);
+					await this.executeSingleClickAction(task, event);
+				})();
 			}, 250);
 			this.clickTimeouts.set(task.path, timeout);
 		}
@@ -2188,9 +2752,9 @@ export class TaskListView extends BasesViewBase {
 		const file = app.vault.getAbstractFileByPath(task.path);
 		if (file instanceof TFile) {
 			if (newTab) {
-				app.workspace.openLinkText(task.path, "", true);
+				void app.workspace.openLinkText(task.path, "", true);
 			} else {
-				app.workspace.getLeaf(false).openFile(file);
+				void app.workspace.getLeaf(false).openFile(file);
 			}
 		}
 	}
@@ -2199,7 +2763,11 @@ export class TaskListView extends BasesViewBase {
 		try {
 			await this.plugin.applyProjectSubtaskFilter(task);
 		} catch (error) {
-			console.error("[TaskNotes][TaskListView] Failed to filter project subtasks", error);
+			tasknotesLogger.error("[TaskNotes][TaskListView] Failed to filter project subtasks", {
+				category: "persistence",
+				operation: "filter-project-subtasks",
+				error: error,
+			});
 			new Notice("Failed to filter project subtasks");
 		}
 	}
@@ -2207,12 +2775,18 @@ export class TaskListView extends BasesViewBase {
 	private async toggleSubtasks(task: TaskInfo, target: HTMLElement): Promise<void> {
 		try {
 			if (!this.plugin.expandedProjectsService) {
-				console.error("[TaskNotes][TaskListView] ExpandedProjectsService not initialized");
+				tasknotesLogger.error(
+					"[TaskNotes][TaskListView] ExpandedProjectsService not initialized",
+					{ category: "stale-data", operation: "expandedprojectsservice-not-initialized" }
+				);
 				new Notice("Service not available. Please try reloading the plugin.");
 				return;
 			}
 
-			const newExpanded = this.plugin.expandedProjectsService.toggle(task.path);
+			const newExpanded = this.plugin.expandedProjectsService.toggle(
+				task.path,
+				this.plugin.settings?.expandSubtasksByDefault === true
+			);
 			target.classList.toggle("task-card__chevron--expanded", newExpanded);
 			target.setAttribute(
 				"aria-label",
@@ -2226,7 +2800,11 @@ export class TaskListView extends BasesViewBase {
 				await toggleSubtasks(card, task, this.plugin, newExpanded);
 			}
 		} catch (error) {
-			console.error("[TaskNotes][TaskListView] Failed to toggle subtasks", error);
+			tasknotesLogger.error("[TaskNotes][TaskListView] Failed to toggle subtasks", {
+				category: "persistence",
+				operation: "toggle-subtasks",
+				error: error,
+			});
 			new Notice("Failed to toggle subtasks");
 		}
 	}
@@ -2242,7 +2820,11 @@ export class TaskListView extends BasesViewBase {
 				await toggleBlockingTasks(card, task, this.plugin, expanded);
 			}
 		} catch (error) {
-			console.error("[TaskNotes][TaskListView] Failed to toggle blocking tasks", error);
+			tasknotesLogger.error("[TaskNotes][TaskListView] Failed to toggle blocking tasks", {
+				category: "persistence",
+				operation: "toggle-blocking-tasks",
+				error: error,
+			});
 			new Notice("Failed to toggle blocking tasks");
 		}
 	}
@@ -2266,151 +2848,57 @@ export class TaskListView extends BasesViewBase {
 			this.virtualScroller.destroy();
 			this.virtualScroller = null;
 		}
+		this.lastVirtualItems = [];
 	}
 
-	/**
-	 * Build a map of task path -> properties for fast lookup during grouping.
-	 * Similar to KanbanView's pattern for swimlane grouping.
-	 * Includes both regular properties and formula results.
-	 */
-	private buildPathToPropsMap(): Map<string, Record<string, any>> {
-		const map = new Map<string, Record<string, any>>();
-		if (!this.data?.data) return map;
-
-		const dataItems = this.dataAdapter.extractDataItems();
-		for (const item of dataItems) {
-			if (item.path) {
-				// Merge regular properties with formula results
-				const props = { ...(item.properties || {}) };
-
-				// Add formula results if available
-				const formulaOutputs = item.basesData?.formulaResults?.cachedFormulaOutputs;
-				if (formulaOutputs && typeof formulaOutputs === 'object') {
-					for (const [formulaName, value] of Object.entries(formulaOutputs)) {
-						// Store with formula. prefix for easy lookup
-						props[`formula.${formulaName}`] = value;
-					}
-				}
-
-				map.set(item.path, props);
-			}
+	private resetVirtualScrollerIfCardRenderChanged(cardRenderSignature: string): void {
+		if (
+			this.virtualScroller &&
+			this.lastCardRenderSignature !== "" &&
+			this.lastCardRenderSignature !== cardRenderSignature
+		) {
+			this.destroyVirtualScroller();
 		}
-		return map;
-	}
-
-	/**
-	 * Get property value from properties object using property ID.
-	 * Handles TaskInfo properties, Bases property IDs (note.*, task.*, file.*), and formulas (formula.*).
-	 */
-	private getPropertyValue(props: Record<string, any>, propertyId: string): any {
-		if (!propertyId) return null;
-
-		// Formula properties are stored with their full prefix (formula.NAME)
-		if (propertyId.startsWith('formula.')) {
-			return props[propertyId] ?? null;
-		}
-
-		// Strip prefix (note., task., file.) from property ID
-		const cleanPropertyId = propertyId.replace(/^(note\.|task\.|file\.)/, '');
-
-		// Get value from properties
-		return props[cleanPropertyId] ?? null;
-	}
-
-	/**
-	 * Convert a property value to a display string for grouping.
-	 * Handles null, undefined, arrays, objects, primitives, and Bases Value objects.
-	 */
-	private valueToString(value: any): string {
-		if (value === null || value === undefined) {
-			return "None";
-		}
-
-		// Handle Bases Value objects (they have a toString() method and often a type property)
-		// Check for Bases Value object by duck-typing (has toString and is an object with constructor)
-		if (typeof value === "object" && value !== null && typeof value.toString === "function") {
-			// Check if it's a Bases NullValue
-			if (value.constructor?.name === "NullValue" || (value.isTruthy && !value.isTruthy())) {
-				return "None";
-			}
-
-			// Check if it's a Bases ListValue (array-like)
-			if (value.constructor?.name === "ListValue" || (Array.isArray(value.value))) {
-				const arr = value.value || [];
-				if (arr.length === 0) return "None";
-				// Recursively convert each item
-				return arr.map((v: any) => this.valueToString(v)).join(", ");
-			}
-
-			// For other Bases Value types (StringValue, NumberValue, BooleanValue, DateValue, etc.)
-			// Use their toString() method
-			const str = value.toString();
-			return str || "None";
-		}
-
-		if (typeof value === "string") {
-			return value || "None";
-		}
-
-		if (typeof value === "number") {
-			return String(value);
-		}
-
-		if (typeof value === "boolean") {
-			return value ? "True" : "False";
-		}
-
-		if (Array.isArray(value)) {
-			return value.length > 0 ? value.map((v) => this.valueToString(v)).join(", ") : "None";
-		}
-
-		return String(value);
-	}
-
-	/**
-	 * Group tasks by a sub-property for nested grouping.
-	 * Returns a Map of sub-group key -> tasks.
-	 */
-	private groupTasksBySubProperty(
-		tasks: TaskInfo[],
-		propertyId: string,
-		pathToProps: Map<string, Record<string, any>>
-	): Map<string, TaskInfo[]> {
-		const subGroups = new Map<string, TaskInfo[]>();
-
-		for (const task of tasks) {
-			const props = pathToProps.get(task.path) || {};
-			const subValue = this.getPropertyValue(props, propertyId);
-			const subKey = this.valueToString(subValue);
-
-			if (!subGroups.has(subKey)) {
-				subGroups.set(subKey, []);
-			}
-			subGroups.get(subKey)!.push(task);
-		}
-
-		return subGroups;
 	}
 
 	private buildTaskSignature(task: TaskInfo): string {
 		// Fast signature using only fields that affect rendering
-		return `${task.path}|${task.title}|${task.status}|${task.priority}|${task.due}|${task.scheduled}|${task.recurrence}|${task.archived}|${task.complete_instances?.join(',')}|${task.reminders?.length}|${task.blocking?.length}|${task.blockedBy?.length}`;
+		return `${task.path}|${task.title}|${task.status}|${task.priority}|${task.due}|${task.scheduled}|${task.recurrence}|${task.archived}|${task.sortOrder}|${task.complete_instances?.join(",")}|${task.reminders?.length}|${task.blocking?.length}|${task.blockedBy?.length}`;
+	}
+
+	private buildCardRenderSignature(
+		visibleProperties: string[] | undefined,
+		cardOptions: TaskCardOptions
+	): string {
+		const propertyLabels = cardOptions.propertyLabels
+			? Object.entries(cardOptions.propertyLabels).sort(([left], [right]) =>
+					left.localeCompare(right)
+				)
+			: [];
+		return JSON.stringify({
+			visibleProperties: visibleProperties ?? null,
+			propertyLabels,
+			expandedRelationshipFilterMode: cardOptions.expandedRelationshipFilterMode ?? null,
+			targetDate: cardOptions.targetDate?.toISOString().slice(0, 10) ?? null,
+		});
 	}
 }
 
 /**
  * Factory function for Bases registration.
- * Returns an actual TaskListView instance (extends BasesView).
+ * Returns an actual TaskListView instance adapted to the BasesView factory type.
  */
-export function buildTaskListViewFactory(plugin: TaskNotesPlugin) {
-	return function (controller: any, containerEl: HTMLElement): TaskListView {
+export function buildTaskListViewFactory(plugin: TaskNotesPlugin): BasesViewFactory {
+	return function (controller: unknown, containerEl: HTMLElement): BasesView {
 		if (!containerEl) {
-			console.error("[TaskNotes][TaskListView] No containerEl provided");
+			tasknotesLogger.error("[TaskNotes][TaskListView] No containerEl provided", {
+				category: "stale-data",
+				operation: "no-containerel-provided",
+			});
 			throw new Error("TaskListView requires a containerEl");
 		}
 
-		// Create and return the view instance directly
-		// TaskListView now properly extends BasesView, so Bases can call its methods directly
-		return new TaskListView(controller, containerEl, plugin);
+		// Create and return the view instance directly; Bases assigns runtime view fields.
+		return new TaskListView(controller, containerEl, plugin) as unknown as BasesView;
 	};
 }

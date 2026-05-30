@@ -1,9 +1,18 @@
-/* eslint-disable no-console, @typescript-eslint/no-non-null-assertion */
+/* eslint-disable @typescript-eslint/no-non-null-assertion -- Dependency graph traversal guards resolved task nodes before dereferencing. */
 import { TFile, App, Events, EventRef } from "obsidian";
-import { FieldMapper } from "../services/FieldMapper";
+import { FieldMapper } from "../core/FieldMapper";
 import { normalizeDependencyList, resolveDependencyEntry } from "./dependencyUtils";
 import { TaskNotesSettings } from "../types/settings";
-import { StatusManager } from "../services/StatusManager";
+import { isPathInExcludedFolder, parseExcludedFolders } from "./pathExclusions";
+import { createTaskNotesLogger } from "./tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Utils/DependencyCache" });
+
+export const EVENT_DEPENDENCY_CACHE_CHANGED = "dependency-cache-changed";
+
+interface DependencyStatusClassifier {
+	isCompletedStatus(statusValue: string): boolean;
+}
 
 /**
  * Minimal cache for task dependencies and project references.
@@ -17,8 +26,9 @@ import { StatusManager } from "../services/StatusManager";
 export class DependencyCache extends Events {
 	private app: App;
 	private settings: TaskNotesSettings;
+	private excludedFolders: string[];
 	private fieldMapper?: FieldMapper;
-	private statusManager: StatusManager;
+	private statusManager: DependencyStatusClassifier;
 
 	// Dependency indexes
 	private dependencySources: Map<string, Set<string>> = new Map(); // task path -> blocking task paths
@@ -26,6 +36,7 @@ export class DependencyCache extends Events {
 
 	// Project references index
 	private projectReferences: Map<string, Set<string>> = new Map(); // project path -> Set<task paths that reference it>
+	private projectReferenceSources: Map<string, Set<string>> = new Map(); // task path -> Set<project paths it references>
 
 	// Initialization state
 	private initialized = false;
@@ -35,18 +46,19 @@ export class DependencyCache extends Events {
 	private eventListeners: EventRef[] = [];
 
 	// Callback to check if a file is a task
-	private isTaskFileCallback: (frontmatter: any) => boolean;
+	private isTaskFileCallback: (frontmatter: unknown) => boolean;
 
 	constructor(
 		app: App,
 		settings: TaskNotesSettings,
 		fieldMapper: FieldMapper | undefined,
-		statusManager: StatusManager,
-		isTaskFileCallback: (frontmatter: any) => boolean
+		statusManager: DependencyStatusClassifier,
+		isTaskFileCallback: (frontmatter: unknown) => boolean
 	) {
 		super();
 		this.app = app;
 		this.settings = settings;
+		this.excludedFolders = parseExcludedFolders(settings.excludedFolders);
 		this.fieldMapper = fieldMapper;
 		this.statusManager = statusManager;
 		this.isTaskFileCallback = isTaskFileCallback;
@@ -73,6 +85,10 @@ export class DependencyCache extends Events {
 		const files = this.app.vault.getMarkdownFiles();
 
 		for (const file of files) {
+			if (!this.isValidFile(file.path)) {
+				continue;
+			}
+
 			const metadata = this.app.metadataCache.getFileCache(file);
 			if (!metadata?.frontmatter || !this.isTaskFileCallback(metadata.frontmatter)) {
 				continue;
@@ -82,6 +98,7 @@ export class DependencyCache extends Events {
 		}
 
 		this.indexesBuilt = true;
+		this.trigger(EVENT_DEPENDENCY_CACHE_CHANGED);
 	}
 
 	/**
@@ -116,15 +133,25 @@ export class DependencyCache extends Events {
 	/**
 	 * Handle file changes
 	 */
-	private handleFileChanged(file: TFile, cache: any): void {
+	private handleFileChanged(file: TFile, cache: unknown): void {
+		const before = this.getFileRelationshipSignature(file.path);
+
+		if (!this.isValidFile(file.path)) {
+			this.clearFileFromIndexes(file.path);
+			this.triggerIfFileRelationshipsChanged(file.path, before);
+			return;
+		}
+
 		const metadata = this.app.metadataCache.getFileCache(file);
 		if (!metadata?.frontmatter) {
-			this.clearFileFromIndexes(file.path);
+			this.clearForwardDependencies(file.path);
+			this.triggerIfFileRelationshipsChanged(file.path, before);
 			return;
 		}
 
 		if (!this.isTaskFileCallback(metadata.frontmatter)) {
-			this.clearFileFromIndexes(file.path);
+			this.clearForwardDependencies(file.path);
+			this.triggerIfFileRelationshipsChanged(file.path, before);
 			return;
 		}
 
@@ -133,6 +160,31 @@ export class DependencyCache extends Events {
 		// Keep reverse dependencies intact - they'll be updated when other tasks change
 		this.clearForwardDependencies(file.path);
 		this.indexTaskFile(file.path, metadata.frontmatter);
+		this.triggerIfFileRelationshipsChanged(file.path, before);
+	}
+
+	private triggerIfFileRelationshipsChanged(path: string, before: string): void {
+		if (this.getFileRelationshipSignature(path) !== before) {
+			this.trigger(EVENT_DEPENDENCY_CACHE_CHANGED);
+		}
+	}
+
+	private getFileRelationshipSignature(path: string): string {
+		const blockingTasks = this.sortedSetValues(this.dependencySources.get(path));
+		const blockedTasks = this.sortedSetValues(this.dependencyTargets.get(path));
+		const referencedProjects = this.sortedSetValues(this.projectReferenceSources.get(path));
+		const projectTasks = this.sortedSetValues(this.projectReferences.get(path));
+
+		return JSON.stringify({
+			blockedTasks,
+			blockingTasks,
+			projectTasks,
+			referencedProjects,
+		});
+	}
+
+	private sortedSetValues(values: Set<string> | undefined): string[] {
+		return values ? Array.from(values).sort() : [];
 	}
 
 	/**
@@ -140,6 +192,7 @@ export class DependencyCache extends Events {
 	 */
 	private handleFileDeleted(path: string): void {
 		this.clearFileFromIndexes(path);
+		this.trigger(EVENT_DEPENDENCY_CACHE_CHANGED);
 	}
 
 	/**
@@ -153,16 +206,21 @@ export class DependencyCache extends Events {
 		this.clearFileFromIndexes(oldPath);
 
 		// Index new path if it's a task
-		if (metadata?.frontmatter && this.isTaskFileCallback(metadata.frontmatter)) {
+		if (
+			this.isValidFile(file.path) &&
+			metadata?.frontmatter &&
+			this.isTaskFileCallback(metadata.frontmatter)
+		) {
 			this.indexTaskFile(file.path, metadata.frontmatter);
 		}
+		this.trigger(EVENT_DEPENDENCY_CACHE_CHANGED);
 	}
 
 	/**
 	 * Resolve a project reference string to a file path
 	 */
 	private resolveProjectReference(sourcePath: string, projectRef: string): string | null {
-		if (!projectRef || typeof projectRef !== 'string') {
+		if (!projectRef || typeof projectRef !== "string") {
 			return null;
 		}
 
@@ -179,7 +237,11 @@ export class DependencyCache extends Events {
 	/**
 	 * Index a task file's dependencies and project references
 	 */
-	private indexTaskFile(path: string, frontmatter: any): void {
+	private indexTaskFile(path: string, frontmatter: Record<string, unknown>): void {
+		if (!this.isValidFile(path)) {
+			return;
+		}
+
 		const dependenciesField = this.fieldMapper?.toUserField("blockedBy") || "blockedBy";
 		const projectField = this.fieldMapper?.toUserField("projects") || "project";
 
@@ -192,7 +254,7 @@ export class DependencyCache extends Events {
 
 				for (const dep of normalized) {
 					const resolved = resolveDependencyEntry(this.app, path, dep);
-					if (resolved?.path) {
+					if (resolved?.path && this.isValidFile(resolved.path)) {
 						blockingTasks.add(resolved.path);
 
 						// Add to targets (reverse mapping)
@@ -215,14 +277,19 @@ export class DependencyCache extends Events {
 			const projects = Array.isArray(project) ? project : [project];
 
 			for (const proj of projects) {
-				if (typeof proj === 'string') {
+				if (typeof proj === "string") {
 					// Resolve the project reference to a full file path
 					const resolvedPath = this.resolveProjectReference(path, proj);
-					if (resolvedPath) {
+					if (resolvedPath && this.isValidFile(resolvedPath)) {
 						if (!this.projectReferences.has(resolvedPath)) {
 							this.projectReferences.set(resolvedPath, new Set());
 						}
 						this.projectReferences.get(resolvedPath)!.add(path);
+
+						if (!this.projectReferenceSources.has(path)) {
+							this.projectReferenceSources.set(path, new Set());
+						}
+						this.projectReferenceSources.get(path)!.add(resolvedPath);
 					}
 				}
 			}
@@ -252,11 +319,18 @@ export class DependencyCache extends Events {
 		}
 
 		// Also clear project references since those are stored in this task's frontmatter
-		for (const [project, taskSet] of this.projectReferences.entries()) {
-			taskSet.delete(path);
-			if (taskSet.size === 0) {
-				this.projectReferences.delete(project);
+		const referencedProjects = this.projectReferenceSources.get(path);
+		if (referencedProjects) {
+			for (const project of referencedProjects) {
+				const taskSet = this.projectReferences.get(project);
+				if (taskSet) {
+					taskSet.delete(path);
+					if (taskSet.size === 0) {
+						this.projectReferences.delete(project);
+					}
+				}
 			}
+			this.projectReferenceSources.delete(path);
 		}
 	}
 
@@ -297,12 +371,34 @@ export class DependencyCache extends Events {
 			this.dependencyTargets.delete(path);
 		}
 
-		// Clear from project references
-		for (const [project, taskSet] of this.projectReferences.entries()) {
-			taskSet.delete(path);
-			if (taskSet.size === 0) {
-				this.projectReferences.delete(project);
+		// Clear project references declared by this file
+		const referencedProjects = this.projectReferenceSources.get(path);
+		if (referencedProjects) {
+			for (const project of referencedProjects) {
+				const taskSet = this.projectReferences.get(project);
+				if (taskSet) {
+					taskSet.delete(path);
+					if (taskSet.size === 0) {
+						this.projectReferences.delete(project);
+					}
+				}
 			}
+			this.projectReferenceSources.delete(path);
+		}
+
+		// Clear this file as a project target
+		const referencingTasks = this.projectReferences.get(path);
+		if (referencingTasks) {
+			for (const taskPath of referencingTasks) {
+				const taskProjects = this.projectReferenceSources.get(taskPath);
+				if (taskProjects) {
+					taskProjects.delete(path);
+					if (taskProjects.size === 0) {
+						this.projectReferenceSources.delete(taskPath);
+					}
+				}
+			}
+			this.projectReferences.delete(path);
 		}
 	}
 
@@ -311,7 +407,14 @@ export class DependencyCache extends Events {
 	 */
 	getBlockingTaskPaths(taskPath: string): string[] {
 		if (!this.indexesBuilt) {
-			console.warn("DependencyCache: getBlockingTaskPaths called before indexes built, building now...");
+			tasknotesLogger.warn(
+				"DependencyCache: getBlockingTaskPaths called before indexes built, building now...",
+				{
+					category: "stale-data",
+					operation:
+						"dependencycache-getblockingtaskpaths-called-indexes-built-building-now",
+				}
+			);
 			// Build synchronously by reading current state
 			this.buildIndexesSync();
 		}
@@ -324,9 +427,21 @@ export class DependencyCache extends Events {
 	 */
 	getBlockedTaskPaths(taskPath: string): string[] {
 		if (!this.indexesBuilt) {
-			console.warn("DependencyCache: getBlockedTaskPaths called before indexes built, building now...");
+			tasknotesLogger.warn(
+				"DependencyCache: getBlockedTaskPaths called before indexes built, building now...",
+				{
+					category: "stale-data",
+					operation:
+						"dependencycache-getblockedtaskpaths-called-indexes-built-building-now",
+				}
+			);
 			this.buildIndexesSync();
 		}
+
+		if (this.isCompletedTask(taskPath)) {
+			return [];
+		}
+
 		const blocked = this.dependencyTargets.get(taskPath);
 		return blocked ? Array.from(blocked) : [];
 	}
@@ -369,12 +484,35 @@ export class DependencyCache extends Events {
 		return false;
 	}
 
+	private isCompletedTask(taskPath: string): boolean {
+		const file = this.app.vault.getAbstractFileByPath(taskPath);
+		if (!(file instanceof TFile)) {
+			return false;
+		}
+
+		const metadata = this.app.metadataCache.getFileCache(file);
+		if (!metadata?.frontmatter) {
+			return false;
+		}
+
+		const statusField = this.fieldMapper?.toUserField("status") || "status";
+		const status = metadata.frontmatter[statusField];
+		return Boolean(status && this.statusManager.isCompletedStatus(status));
+	}
+
 	/**
 	 * Get tasks referencing a project
 	 */
 	getTasksReferencingProject(projectPath: string): string[] {
 		if (!this.indexesBuilt) {
-			console.warn("DependencyCache: getTasksReferencingProject called before indexes built, building now...");
+			tasknotesLogger.warn(
+				"DependencyCache: getTasksReferencingProject called before indexes built, building now...",
+				{
+					category: "stale-data",
+					operation:
+						"dependencycache-gettasksreferencingproject-called-indexes-built-building-now",
+				}
+			);
 			this.buildIndexesSync();
 		}
 		const tasks = this.projectReferences.get(projectPath);
@@ -386,7 +524,14 @@ export class DependencyCache extends Events {
 	 */
 	isFileUsedAsProject(filePath: string): boolean {
 		if (!this.indexesBuilt) {
-			console.warn("DependencyCache: isFileUsedAsProject called before indexes built, building now...");
+			tasknotesLogger.warn(
+				"DependencyCache: isFileUsedAsProject called before indexes built, building now...",
+				{
+					category: "stale-data",
+					operation:
+						"dependencycache-isfileusedasproject-called-indexes-built-building-now",
+				}
+			);
 			this.buildIndexesSync();
 		}
 		return this.projectReferences.has(filePath);
@@ -401,6 +546,10 @@ export class DependencyCache extends Events {
 		const files = this.app.vault.getMarkdownFiles();
 
 		for (const file of files) {
+			if (!this.isValidFile(file.path)) {
+				continue;
+			}
+
 			const metadata = this.app.metadataCache.getFileCache(file);
 			if (!metadata?.frontmatter || !this.isTaskFileCallback(metadata.frontmatter)) {
 				continue;
@@ -410,6 +559,25 @@ export class DependencyCache extends Events {
 		}
 
 		this.indexesBuilt = true;
+		this.trigger(EVENT_DEPENDENCY_CACHE_CHANGED);
+	}
+
+	updateConfig(settings: TaskNotesSettings): void {
+		this.settings = settings;
+		this.excludedFolders = parseExcludedFolders(settings.excludedFolders);
+		this.clearIndexes();
+		this.indexesBuilt = false;
+	}
+
+	private isValidFile(path: string): boolean {
+		return !isPathInExcludedFolder(path, this.excludedFolders);
+	}
+
+	private clearIndexes(): void {
+		this.dependencySources.clear();
+		this.dependencyTargets.clear();
+		this.projectReferences.clear();
+		this.projectReferenceSources.clear();
 	}
 
 	/**
@@ -423,9 +591,7 @@ export class DependencyCache extends Events {
 		this.eventListeners = [];
 
 		// Clear indexes
-		this.dependencySources.clear();
-		this.dependencyTargets.clear();
-		this.projectReferences.clear();
+		this.clearIndexes();
 
 		this.initialized = false;
 		this.indexesBuilt = false;

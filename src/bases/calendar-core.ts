@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-non-null-assertion */
+/* eslint-disable @typescript-eslint/no-non-null-assertion -- FullCalendar callbacks provide checked DOM references after mount. */
 /**
  * Shared Calendar Core Logic
  *
@@ -19,12 +19,42 @@ import {
 	parseDateToUTC,
 	getTodayLocal,
 } from "../utils/dateUtils";
-import { generateRecurringInstances, updateTimeblockInDailyNote, addDTSTARTToRecurrenceRuleWithDraggedTime } from "../utils/helpers";
-import { Notice } from "obsidian";
-import { getAllDailyNotes, getDailyNote, appHasDailyNotesPluginLoaded, createDailyNote } from "obsidian-daily-notes-interface";
-import { TimeblockCreationModal } from "../modals/TimeblockCreationModal";
+import {
+	generateRecurringInstances,
+	updateTimeblockInDailyNote,
+	copyTimeblockToDailyNote,
+	addDTSTARTToRecurrenceRuleWithDraggedTime,
+} from "../utils/helpers";
+import { Notice, TFile } from "obsidian";
+import {
+	getAllDailyNotes,
+	getDailyNote,
+	appHasDailyNotesPluginLoaded,
+	createDailyNote,
+} from "obsidian-daily-notes-interface";
+import {
+	TimeblockCreationModal,
+	type TimeblockCreationResult,
+} from "../modals/TimeblockCreationModal";
 import { openTaskSelector } from "../modals/TaskSelectorWithCreateModal";
 import { TimeblockInfoModal } from "../modals/TimeblockInfoModal";
+import { colorWithAlpha, isCssVariableColor, normalizeThemeColor } from "../utils/themeColors";
+import {
+	calculateAllDayEndDate,
+	createDueTaskEvent,
+	createScheduledTaskEvent,
+	createScheduledToDueSpanTaskEvent,
+	createScheduledToDueSpanTaskEvents,
+	createTimeEntryTaskEvents,
+	type CalendarTaskEventContext,
+} from "./calendarTaskEvents";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Bases/CalendarCore" });
+
+export { calculateAllDayEndDate } from "./calendarTaskEvents";
+
+const MIN_EXTERNAL_TIMED_EVENT_DURATION_MS = 1;
 
 export interface CalendarEvent {
 	id: string;
@@ -40,10 +70,18 @@ export interface CalendarEvent {
 		taskInfo?: TaskInfo;
 		icsEvent?: ICSEvent;
 		timeblock?: TimeBlock;
-		eventType: "scheduled" | "due" | "scheduledToDueSpan" | "timeEntry" | "recurring" | "ics" | "timeblock" | "property-based";
+		eventType:
+			| "scheduled"
+			| "due"
+			| "scheduledToDueSpan"
+			| "timeEntry"
+			| "recurring"
+			| "ics"
+			| "timeblock"
+			| "property-based";
 		filePath?: string; // For property-based events
-		file?: any; // For property-based events
-		basesEntry?: any; // For property-based events - full Bases entry with getValue()
+		file?: unknown; // For property-based events
+		basesEntry?: unknown; // For property-based events - full Bases entry with getValue()
 		isCompleted?: boolean;
 		isSkipped?: boolean;
 		isRecurringInstance?: boolean;
@@ -56,7 +94,56 @@ export interface CalendarEvent {
 		isMicrosoftCalendar?: boolean; // For Microsoft Calendar events
 		timeEntryIndex?: number;
 		originalDate?: string; // For timeblock events - tracks original date for move operations
+		relatedNoteCount?: number; // For calendar events linked to notes/tasks
 	};
+}
+
+export interface ICSEventRenderOptions {
+	relatedNoteCount?: number;
+}
+
+type CalendarEventLike = {
+	start?: Date | null;
+	end?: Date | null;
+	allDay?: boolean;
+	extendedProps?: Record<string, unknown> & Partial<CalendarEvent["extendedProps"]>;
+};
+
+type CalendarEventArgLike = {
+	event?: CalendarEventLike;
+	start?: Date;
+	extendedProps?: Partial<CalendarEvent["extendedProps"]>;
+};
+
+type CalendarMutationInfo = {
+	event: CalendarEventLike;
+	revert: () => void;
+};
+
+type TimeblockCopyModifierEvent = Pick<MouseEvent, "altKey" | "ctrlKey" | "metaKey">;
+
+type FrontmatterWithTimeblocks = {
+	timeblocks?: unknown[];
+};
+
+type ObsidianMoment = import("moment").Moment;
+
+type WindowWithMoment = Window & {
+	moment(input?: string | Date): ObsidianMoment;
+};
+
+function getErrorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+export function isTimeblockCopyModifierPressed(
+	event: TimeblockCopyModifierEvent | undefined
+): boolean {
+	return Boolean(event?.ctrlKey || event?.metaKey || event?.altKey);
+}
+
+function getWindowMoment(input?: string | Date): ObsidianMoment {
+	return (window as unknown as WindowWithMoment).moment(input);
 }
 
 export interface CalendarEventGenerationOptions {
@@ -65,30 +152,26 @@ export interface CalendarEventGenerationOptions {
 	showScheduledToDueSpan?: boolean;
 	showTimeEntries?: boolean;
 	showRecurring?: boolean;
+	showCompletedRecurringInstances?: boolean;
+	showSkippedRecurringInstances?: boolean;
 	showICSEvents?: boolean;
 	showTimeblocks?: boolean;
 	visibleStart?: Date;
 	visibleEnd?: Date;
 }
 
+interface RecurringInstanceVisibilityOptions {
+	showCompletedRecurringInstances?: boolean;
+	showSkippedRecurringInstances?: boolean;
+	showProjectedRecurringInstances?: boolean;
+}
+
 /**
- * Convert hex color to rgba with alpha.
- * Returns the original value if it's not a valid hex color (e.g., CSS variables).
+ * Convert a configured color to a translucent calendar color.
+ * Theme colors are returned as color-mix() values so Obsidian themes can control them.
  */
 export function hexToRgba(hex: string, alpha: number): string {
-	// Handle CSS variables - return them unchanged since they can't be converted
-	if (hex.startsWith("var(")) {
-		return hex;
-	}
-	hex = hex.replace("#", "");
-	// Validate hex format
-	if (!/^[0-9A-Fa-f]{6}$/.test(hex)) {
-		return `rgba(128, 128, 128, ${alpha})`; // Fallback to gray if invalid
-	}
-	const r = parseInt(hex.substring(0, 2), 16);
-	const g = parseInt(hex.substring(2, 4), 16);
-	const b = parseInt(hex.substring(4, 6), 16);
-	return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+	return colorWithAlpha(hex, alpha);
 }
 
 /**
@@ -96,7 +179,7 @@ export function hexToRgba(hex: string, alpha: number): string {
  * Uses activeDocument to support pop-out windows
  */
 export function isDarkMode(): boolean {
-	return activeDocument.body.classList.contains('theme-dark');
+	return activeDocument.body.classList.contains("theme-dark");
 }
 
 /**
@@ -105,17 +188,17 @@ export function isDarkMode(): boolean {
  */
 export function getEventTextColor(useThemeColor = false): string {
 	if (useThemeColor) {
-		return isDarkMode() ? '#e8eaed' : '#202124'; // Light text in dark mode, dark text in light mode
+		return isDarkMode() ? "#e8eaed" : "#202124"; // Light text in dark mode, dark text in light mode
 	}
 	// For non-themed events, return empty (use border color)
-	return '';
+	return "";
 }
 
 /**
  * Check if a color string is a CSS variable
  */
 export function isCssVariable(color: string): boolean {
-	return color.startsWith("var(");
+	return isCssVariableColor(color);
 }
 
 /**
@@ -168,34 +251,45 @@ export function applyRecurringTaskStyling(
 
 	if (isNextScheduledOccurrence) {
 		// Next scheduled occurrence: Normal task styling (solid border, full opacity)
-		element.style.borderStyle = "solid";
-		element.style.borderWidth = "2px";
+		element.classList.remove("tn-static-border-style-dashed-12296c91");
+		element.classList.add("tn-static-border-style-solid-11080b69");
+		element.classList.add("tn-static-border-width-2px-a1222254");
 		element.setAttribute("data-next-scheduled", "true");
 		element.classList.add("fc-next-scheduled-event");
 
 		// Apply dimmed appearance for completed instances
 		if (isCompleted) {
-			element.style.opacity = "0.6";
+			element.classList.remove(
+				"tn-static-opacity-0-8d919cb5",
+				"tn-static-opacity-1-c6e7979d"
+			);
+			element.classList.add("tn-static-opacity-0-6-d95b59ac");
 		}
 	} else if (isPatternInstance) {
 		// Pattern occurrences: Recurring preview styling (dashed border, reduced opacity)
-		element.style.borderStyle = "dashed";
-		element.style.borderWidth = "2px";
+		element.classList.remove("tn-static-border-style-solid-11080b69");
+		element.classList.add("tn-static-border-style-dashed-12296c91");
+		element.classList.add("tn-static-border-width-2px-a1222254");
 		element.style.opacity = isCompleted ? "0.4" : "0.7"; // Reduced opacity for pattern instances
 
 		element.setAttribute("data-pattern-instance", "true");
 		element.classList.add("fc-pattern-instance-event");
 	} else if (isRecurringInstance) {
 		// Legacy recurring instances (for backward compatibility)
-		element.style.borderStyle = "dashed";
-		element.style.borderWidth = "2px";
+		element.classList.remove("tn-static-border-style-solid-11080b69");
+		element.classList.add("tn-static-border-style-dashed-12296c91");
+		element.classList.add("tn-static-border-width-2px-a1222254");
 
 		element.setAttribute("data-recurring", "true");
 		element.classList.add("fc-recurring-event");
 
 		// Apply dimmed appearance for completed instances
 		if (isCompleted) {
-			element.style.opacity = "0.6";
+			element.classList.remove(
+				"tn-static-opacity-0-8d919cb5",
+				"tn-static-opacity-1-c6e7979d"
+			);
+			element.classList.add("tn-static-opacity-0-6-d95b59ac");
 		}
 	}
 
@@ -203,10 +297,16 @@ export function applyRecurringTaskStyling(
 	if (isCompleted) {
 		const titleElement = element.querySelector(".fc-event-title, .fc-event-title-container");
 		if (titleElement) {
-			(titleElement as HTMLElement).style.textDecoration = "line-through";
+			(titleElement as HTMLElement).classList.remove(
+				"tn-static-text-decoration-none-80d654f9"
+			);
+			(titleElement as HTMLElement).classList.add(
+				"tn-static-text-decoration-line-through-7059a4e5"
+			);
 		} else {
 			// Fallback: apply to the entire event element
-			element.style.textDecoration = "line-through";
+			element.classList.remove("tn-static-text-decoration-none-80d654f9");
+			element.classList.add("tn-static-text-decoration-line-through-7059a4e5");
 		}
 		element.classList.add("fc-completed-event");
 	}
@@ -275,7 +375,11 @@ export async function handlePatternInstanceDrop(
 
 		// The refresh will happen automatically via EVENT_TASK_UPDATED listener
 	} catch (error) {
-		console.error("Error updating pattern instance time:", error);
+		tasknotesLogger.error("Error updating pattern instance time:", {
+			category: "provider",
+			operation: "updating-pattern-instance-time",
+			error: error,
+		});
 		throw error;
 	}
 }
@@ -284,18 +388,19 @@ export async function handlePatternInstanceDrop(
  * Handle dropping a recurring task event (next scheduled, pattern, or legacy)
  */
 export async function handleRecurringTaskDrop(
-	dropInfo: any,
+	dropInfo: CalendarMutationInfo,
 	taskInfo: TaskInfo,
 	plugin: TaskNotesPlugin
 ): Promise<void> {
-	const {
-		isRecurringInstance,
-		isNextScheduledOccurrence,
-		isPatternInstance,
-	} = dropInfo.event.extendedProps;
+	const { isRecurringInstance, isNextScheduledOccurrence, isPatternInstance } =
+		dropInfo.event.extendedProps ?? {};
 
 	const newStart = dropInfo.event.start;
-	const allDay = dropInfo.event.allDay;
+	if (!newStart) {
+		dropInfo.revert();
+		return;
+	}
+	const allDay = dropInfo.event.allDay ?? false;
 
 	if (isNextScheduledOccurrence) {
 		// Dragging Next Scheduled Occurrence: Updates only task.scheduled (manual reschedule)
@@ -336,17 +441,13 @@ export async function handleRecurringTaskDrop(
  * Get target date for calendar event context menu
  * Uses the same UTC-anchored logic as AdvancedCalendarView
  */
-export function getTargetDateForEvent(eventArg: any): Date {
-
+export function getTargetDateForEvent(eventArg: unknown): Date {
 	// Extract from eventArg.event if it's an event mount arg, or directly if it's the event
-	const event = eventArg.event || eventArg;
+	const eventContainer = eventArg as CalendarEventArgLike;
+	const event = eventContainer.event || eventContainer;
 	const extendedProps = event.extendedProps || {};
-	const {
-		isRecurringInstance,
-		isNextScheduledOccurrence,
-		isPatternInstance,
-		instanceDate,
-	} = extendedProps;
+	const { isRecurringInstance, isNextScheduledOccurrence, isPatternInstance, instanceDate } =
+		extendedProps;
 
 	// For recurring tasks, use UTC anchor for instance date (matches AdvancedCalendarView)
 	if ((isRecurringInstance || isNextScheduledOccurrence || isPatternInstance) && instanceDate) {
@@ -366,180 +467,76 @@ export function getTargetDateForEvent(eventArg: any): Date {
 	return getTodayLocal();
 }
 
-/**
- * Calculate all-day end date based on time estimate
- */
-export function calculateAllDayEndDate(startDate: string, timeEstimate?: number): string | undefined {
-	if (!timeEstimate) return undefined;
+export function shiftTaskDatePreservingTime(dateValue: string, timeDiffMs: number): string {
+	const oldDate = parseDateToLocal(dateValue);
+	const shiftedDate = new Date(oldDate.getTime() + timeDiffMs);
 
-	// For all-day events, add days based on time estimate (24 hours = 1 day)
-	const days = Math.ceil(timeEstimate / (24 * 60));
-	const start = parseDateToUTC(startDate);
-	const end = new Date(Date.UTC(
-		start.getUTCFullYear(),
-		start.getUTCMonth(),
-		start.getUTCDate() + days
-	));
-	return formatDateForStorage(end);
+	return hasTimeComponent(dateValue)
+		? format(shiftedDate, "yyyy-MM-dd'T'HH:mm")
+		: format(shiftedDate, "yyyy-MM-dd");
+}
+
+function createTaskEventContext(plugin: TaskNotesPlugin): CalendarTaskEventContext {
+	return {
+		getPriorityColor: (priority) => plugin.priorityManager.getPriorityConfig(priority)?.color,
+		isCompletedStatus: (status) => plugin.statusManager.isCompletedStatus(status),
+		getThemeTextColor: (useThemeColor = false) => getEventTextColor(useThemeColor),
+	};
 }
 
 /**
  * Create scheduled event from task
  */
-export function createScheduledEvent(task: TaskInfo, plugin: TaskNotesPlugin): CalendarEvent | null {
-	if (!task.scheduled) return null;
-
-	const hasTime = hasTimeComponent(task.scheduled);
-	const startDate = task.scheduled;
-
-	let endDate: string | undefined;
-	if (hasTime && task.timeEstimate) {
-		const start = parseDateToLocal(startDate);
-		const end = new Date(start.getTime() + task.timeEstimate * 60 * 1000);
-		endDate = format(end, "yyyy-MM-dd'T'HH:mm");
-	} else if (!hasTime) {
-		endDate = calculateAllDayEndDate(startDate, task.timeEstimate);
-	}
-
-	const priorityConfig = plugin.priorityManager.getPriorityConfig(task.priority);
-	const borderColor = priorityConfig?.color || "var(--color-accent)";
-	const isCompleted = plugin.statusManager.isCompletedStatus(task.status);
-	// Use theme-appropriate text color when border is a CSS variable
-	const textColor = isCssVariable(borderColor) ? getEventTextColor(true) : borderColor;
-
-	return {
-		id: `scheduled-${task.path}`,
-		title: task.title,
-		start: startDate,
-		end: endDate,
-		allDay: !hasTime,
-		backgroundColor: "transparent",
-		borderColor: borderColor,
-		textColor: textColor,
-		editable: true,
-		extendedProps: {
-			taskInfo: task,
-			eventType: "scheduled",
-			isCompleted: isCompleted,
-		},
-	};
+export function createScheduledEvent(
+	task: TaskInfo,
+	plugin: TaskNotesPlugin
+): CalendarEvent | null {
+	return createScheduledTaskEvent(task, createTaskEventContext(plugin));
 }
 
 /**
  * Create due event from task
  */
 export function createDueEvent(task: TaskInfo, plugin: TaskNotesPlugin): CalendarEvent | null {
-	if (!task.due) return null;
-
-	const hasTime = hasTimeComponent(task.due);
-	const startDate = task.due;
-
-	let endDate: string | undefined;
-	if (hasTime) {
-		const start = parseDateToLocal(startDate);
-		const end = new Date(start.getTime() + 30 * 60 * 1000);
-		endDate = format(end, "yyyy-MM-dd'T'HH:mm");
-	}
-
-	const priorityConfig = plugin.priorityManager.getPriorityConfig(task.priority);
-	const borderColor = priorityConfig?.color || "var(--color-orange)";
-	const fadedBackground = hexToRgba(borderColor, 0.15);
-	const isCompleted = plugin.statusManager.isCompletedStatus(task.status);
-	// Use theme-appropriate text color when border is a CSS variable
-	const textColor = isCssVariable(borderColor) ? getEventTextColor(true) : borderColor;
-
-	return {
-		id: `due-${task.path}`,
-		title: `DUE: ${task.title}`,
-		start: startDate,
-		end: endDate,
-		allDay: !hasTime,
-		backgroundColor: fadedBackground,
-		borderColor: borderColor,
-		textColor: textColor,
-		editable: true,
-		extendedProps: {
-			taskInfo: task,
-			eventType: "due",
-			isCompleted: isCompleted,
-		},
-	};
+	return createDueTaskEvent(task, createTaskEventContext(plugin));
 }
 
-/**
- * Create a spanning event from scheduled date to due date.
- * Shows the task as a multi-day bar from when work starts to when it's due.
- */
-export function createScheduledToDueSpanEvent(task: TaskInfo, plugin: TaskNotesPlugin): CalendarEvent | null {
-	if (!task.scheduled || !task.due) return null;
+export function createScheduledToDueSpanEvents(
+	task: TaskInfo,
+	plugin: TaskNotesPlugin,
+	visibleStart?: Date,
+	visibleEnd?: Date
+): CalendarEvent[] {
+	return createScheduledToDueSpanTaskEvents(
+		task,
+		createTaskEventContext(plugin),
+		visibleStart,
+		visibleEnd
+	);
+}
 
-	// Parse dates to compare them
-	const scheduledDate = parseDateToLocal(task.scheduled);
-	const dueDate = parseDateToLocal(task.due);
-
-	// Skip if due is before or same as scheduled (no span to show)
-	if (dueDate <= scheduledDate) return null;
-
-	// For FullCalendar, the end date for all-day events is exclusive,
-	// so we need to add one day to include the due date
-	const endDateExclusive = new Date(dueDate);
-	endDateExclusive.setDate(endDateExclusive.getDate() + 1);
-
-	const priorityConfig = plugin.priorityManager.getPriorityConfig(task.priority);
-	const borderColor = priorityConfig?.color || "var(--color-accent)";
-	const fadedBackground = hexToRgba(borderColor, 0.2);
-	const isCompleted = plugin.statusManager.isCompletedStatus(task.status);
-	const textColor = isCssVariable(borderColor) ? getEventTextColor(true) : borderColor;
-
-	return {
-		id: `span-${task.path}`,
-		title: task.title,
-		start: format(scheduledDate, "yyyy-MM-dd"),
-		end: format(endDateExclusive, "yyyy-MM-dd"),
-		allDay: true,
-		backgroundColor: fadedBackground,
-		borderColor: borderColor,
-		textColor: textColor,
-		editable: true, // Span events can be dragged to shift both scheduled and due dates
-		extendedProps: {
-			taskInfo: task,
-			eventType: "scheduledToDueSpan",
-			isCompleted: isCompleted,
-		},
-	};
+export function createScheduledToDueSpanEvent(
+	task: TaskInfo,
+	plugin: TaskNotesPlugin
+): CalendarEvent | null {
+	return createScheduledToDueSpanTaskEvent(task, createTaskEventContext(plugin));
 }
 
 /**
  * Create time entry events from task
  */
 export function createTimeEntryEvents(task: TaskInfo, plugin: TaskNotesPlugin): CalendarEvent[] {
-	if (!task.timeEntries) return [];
-
-	const isCompleted = plugin.statusManager.isCompletedStatus(task.status);
-
-	return task.timeEntries
-		.filter((entry) => entry.endTime)
-		.map((entry, index) => ({
-			id: `timeentry-${task.path}-${index}`,
-			title: task.title,
-			start: entry.startTime,
-			end: entry.endTime!,
-			allDay: false,
-			// Colors are handled by CSS via data-event-type="timeEntry"
-			editable: true, // Allow drag and resize
-			extendedProps: {
-				taskInfo: task,
-				eventType: "timeEntry" as const,
-				isCompleted: isCompleted,
-				timeEntryIndex: index,
-			},
-		}));
+	return createTimeEntryTaskEvents(task, createTaskEventContext(plugin));
 }
 
 /**
  * Create ICS calendar event (supports ICS subscriptions, Google Calendar, and Microsoft Calendar)
  */
-export function createICSEvent(icsEvent: ICSEvent, plugin: TaskNotesPlugin): CalendarEvent | null {
+export function createICSEvent(
+	icsEvent: ICSEvent,
+	plugin: TaskNotesPlugin,
+	options: ICSEventRenderOptions = {}
+): CalendarEvent | null {
 	try {
 		// Check if this is a Google Calendar or Microsoft Calendar event
 		const isGoogleCalendar = icsEvent.subscriptionId.startsWith("google-");
@@ -572,17 +569,23 @@ export function createICSEvent(icsEvent: ICSEvent, plugin: TaskNotesPlugin): Cal
 				return null;
 			}
 
-			backgroundColor = hexToRgba(subscription.color, 0.2);
-			borderColor = subscription.color;
-			textColor = borderColor; // Use border color for ICS subscriptions (existing behavior)
+			borderColor = normalizeThemeColor(subscription.color, "#3788d8");
+			backgroundColor = hexToRgba(borderColor, 0.2);
+			textColor = isCssVariable(borderColor) ? getEventTextColor(true) : borderColor;
 			subscriptionName = subscription.name;
 		}
+
+		const { start, end } = normalizeExternalTimedEventRange(
+			icsEvent.start,
+			icsEvent.end,
+			icsEvent.allDay
+		);
 
 		return {
 			id: icsEvent.id,
 			title: icsEvent.title,
-			start: icsEvent.start,
-			end: icsEvent.end,
+			start,
+			end,
 			allDay: icsEvent.allDay,
 			backgroundColor: backgroundColor,
 			borderColor: borderColor,
@@ -594,12 +597,74 @@ export function createICSEvent(icsEvent: ICSEvent, plugin: TaskNotesPlugin): Cal
 				subscriptionName: subscriptionName,
 				isGoogleCalendar: isGoogleCalendar,
 				isMicrosoftCalendar: isMicrosoftCalendar,
+				relatedNoteCount:
+					options.relatedNoteCount && options.relatedNoteCount > 0
+						? options.relatedNoteCount
+						: undefined,
 			},
 		};
 	} catch (error) {
-		console.error("Error creating ICS event:", error);
+		tasknotesLogger.error("Error creating ICS event:", {
+			category: "provider",
+			operation: "creating-ics-event",
+			error: error,
+		});
 		return null;
 	}
+}
+
+/**
+ * FullCalendar list views can render a timed external event under multiple day
+ * headers when the provider supplies a true zero-duration range (end === start).
+ * Clamp those point-in-time external events to a minimal positive duration
+ * before handing them to FullCalendar, while preserving the raw provider event
+ * unchanged in extendedProps for display and debugging.
+ */
+function normalizeExternalTimedEventRange(
+	start: string,
+	end: string | undefined,
+	allDay: boolean
+): { start: string; end?: string } {
+	if (allDay || !end) {
+		return { start, end };
+	}
+
+	const startDate = new Date(start);
+	const endDate = new Date(end);
+
+	if (
+		Number.isNaN(startDate.getTime()) ||
+		Number.isNaN(endDate.getTime()) ||
+		endDate.getTime() !== startDate.getTime()
+	) {
+		return { start, end };
+	}
+
+	const normalizedEnd = new Date(endDate.getTime() + MIN_EXTERNAL_TIMED_EVENT_DURATION_MS);
+	return {
+		start,
+		end: formatExternalTimedEventEnd(normalizedEnd, end),
+	};
+}
+
+function formatExternalTimedEventEnd(date: Date, originalEnd: string): string {
+	if (/Z$/i.test(originalEnd)) {
+		return date.toISOString();
+	}
+
+	const offsetMatch = originalEnd.match(/([+-])(\d{2}):?(\d{2})$/);
+	if (offsetMatch) {
+		const [, sign, hours, minutes] = offsetMatch;
+		const offsetMinutes = Number(hours) * 60 + Number(minutes);
+		const offsetMs = offsetMinutes * 60 * 1000 * (sign === "+" ? 1 : -1);
+		const shifted = new Date(date.getTime() + offsetMs);
+		const pad = (value: number, length = 2) => String(value).padStart(length, "0");
+		const datePart = `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`;
+		const timePart = `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}.${pad(shifted.getUTCMilliseconds(), 3)}`;
+		return `${datePart}T${timePart}${sign}${hours}:${minutes}`;
+	}
+
+	return format(date, "yyyy-MM-dd'T'HH:mm:ss.SSS");
 }
 
 /**
@@ -648,7 +713,7 @@ export function createNextScheduledEvent(
 	}
 
 	const priorityConfig = plugin.priorityManager.getPriorityConfig(task.priority);
-	const borderColor = priorityConfig?.color || "var(--color-accent)";
+	const borderColor = normalizeThemeColor(priorityConfig?.color, "var(--color-accent)");
 	const isInstanceCompleted = task.complete_instances?.includes(instanceDate) || false;
 	const isInstanceSkipped = task.skipped_instances?.includes(instanceDate) || false;
 	// Use theme-appropriate text color when border is a CSS variable
@@ -706,7 +771,7 @@ export function createRecurringEvent(
 	}
 
 	const priorityConfig = plugin.priorityManager.getPriorityConfig(task.priority);
-	const borderColor = priorityConfig?.color || "var(--color-accent)";
+	const borderColor = normalizeThemeColor(priorityConfig?.color, "var(--color-accent)");
 	const isInstanceCompleted = task.complete_instances?.includes(instanceDate) || false;
 	const isInstanceSkipped = task.skipped_instances?.includes(instanceDate) || false;
 
@@ -745,85 +810,252 @@ export function createRecurringEvent(
 }
 
 /**
+ * Create an event for a recorded recurring instance whose date is stored in
+ * complete_instances or skipped_instances but may not be part of the RRULE.
+ */
+export function createRecordedRecurringInstanceEvent(
+	task: TaskInfo,
+	eventStart: string,
+	instanceDate: string,
+	templateTime: string,
+	plugin: TaskNotesPlugin
+): CalendarEvent | null {
+	const hasTime = hasTimeComponent(eventStart);
+
+	let endDate: string | undefined;
+	if (hasTime && task.timeEstimate) {
+		const start = parseDateToLocal(eventStart);
+		const end = new Date(start.getTime() + task.timeEstimate * 60 * 1000);
+		endDate = format(end, "yyyy-MM-dd'T'HH:mm");
+	} else if (!hasTime) {
+		endDate = calculateAllDayEndDate(eventStart, task.timeEstimate);
+	}
+
+	const priorityConfig = plugin.priorityManager.getPriorityConfig(task.priority);
+	const borderColor = normalizeThemeColor(priorityConfig?.color, "var(--color-accent)");
+	const isInstanceCompleted = task.complete_instances?.includes(instanceDate) || false;
+	const isInstanceSkipped = task.skipped_instances?.includes(instanceDate) || false;
+	const textColor = isCssVariable(borderColor) ? getEventTextColor(true) : borderColor;
+
+	let backgroundColor = "transparent";
+	if (isInstanceCompleted) {
+		backgroundColor = "rgba(0,0,0,0.3)";
+	} else if (isInstanceSkipped) {
+		backgroundColor = "rgba(128,128,128,0.2)";
+	}
+
+	return {
+		id: `recurring-recorded-${task.path}-${instanceDate}`,
+		title: task.title,
+		start: eventStart,
+		end: endDate,
+		allDay: !hasTime,
+		backgroundColor,
+		borderColor,
+		textColor,
+		editable: false,
+		extendedProps: {
+			taskInfo: task,
+			eventType: "recurring",
+			isCompleted: isInstanceCompleted,
+			isSkipped: isInstanceSkipped,
+			isRecurringInstance: true,
+			instanceDate,
+			recurringTemplateTime: templateTime,
+		},
+	};
+}
+
+/**
  * Generate recurring task instances for calendar display
  */
 export function generateRecurringTaskInstances(
 	task: TaskInfo,
 	startDate: Date,
 	endDate: Date,
-	plugin: TaskNotesPlugin
+	plugin: TaskNotesPlugin,
+	options: RecurringInstanceVisibilityOptions = {}
 ): CalendarEvent[] {
 	if (!task.recurrence || !task.scheduled) {
 		return [];
 	}
 
+	const {
+		showCompletedRecurringInstances = true,
+		showSkippedRecurringInstances = true,
+		showProjectedRecurringInstances = true,
+	} = options;
 	const instances: CalendarEvent[] = [];
+	const emittedInstanceDates = new Set<string>();
 	const hasOriginalTime = hasTimeComponent(task.scheduled);
 	const templateTime = getRecurringTime(task);
 	const nextScheduledDate = getDatePart(task.scheduled);
 
-	// 1. Create next scheduled occurrence event
-	const scheduledTime = hasOriginalTime ? getTimePart(task.scheduled) : null;
-	const scheduledEventStart = scheduledTime
-		? `${nextScheduledDate}T${scheduledTime}`
-		: nextScheduledDate;
-	const nextScheduledEvent = createNextScheduledEvent(
-		task,
-		scheduledEventStart,
-		nextScheduledDate,
-		scheduledTime || "09:00",
-		plugin
-	);
-	if (nextScheduledEvent) {
-		instances.push(nextScheduledEvent);
-	}
-
-	// 2. Generate pattern instances from recurrence rule
-	// For yearly recurring tasks, extend the look-ahead period to ensure we find occurrences
-	// even when viewing short calendar ranges (weekly, 3-day, day views)
-	let adjustedEndDate = endDate;
-	if (typeof task.recurrence === "string" && task.recurrence.includes("FREQ=YEARLY")) {
-		// For yearly tasks, look ahead ~2.2 years to ensure we find at least one occurrence
-		const lookAheadDays = 800;
-		adjustedEndDate = new Date(startDate.getTime() + lookAheadDays * 24 * 60 * 60 * 1000);
-	}
-	const recurringDates = generateRecurringInstances(task, startDate, adjustedEndDate);
-
-	// Filter instances to only show those within the original visible date range
-	// Compare by date only (not time) since FullCalendar boundaries are at midnight local time
-	// but RRule generates occurrences at the task's scheduled time in UTC (issue #1582)
-	const endDateOnly = formatDateForStorage(endDate);
-	for (const date of recurringDates) {
-		const instanceDate = formatDateForStorage(date);
-
-		// Skip instances outside the original visible range (for yearly tasks with extended look-ahead)
-		// Compare dates as strings (YYYY-MM-DD) to avoid timezone/time issues
-		if (instanceDate > endDateOnly) {
-			continue;
+	if (showProjectedRecurringInstances) {
+		// 1. Create next scheduled occurrence event
+		const scheduledTime = hasOriginalTime ? getTimePart(task.scheduled) : null;
+		const scheduledEventStart = scheduledTime
+			? `${nextScheduledDate}T${scheduledTime}`
+			: nextScheduledDate;
+		const nextScheduledEvent = createNextScheduledEvent(
+			task,
+			scheduledEventStart,
+			nextScheduledDate,
+			scheduledTime || "09:00",
+			plugin
+		);
+		if (
+			nextScheduledEvent &&
+			shouldShowRecurringInstance(
+				task,
+				nextScheduledDate,
+				showCompletedRecurringInstances,
+				showSkippedRecurringInstances
+			)
+		) {
+			instances.push(nextScheduledEvent);
+			emittedInstanceDates.add(nextScheduledDate);
 		}
 
-		// Skip if conflicts with next scheduled occurrence
-		if (instanceDate === nextScheduledDate) {
+		// 2. Generate pattern instances from recurrence rule
+		// For yearly recurring tasks, extend the look-ahead period to ensure we find occurrences
+		// even when viewing short calendar ranges (weekly, 3-day, day views)
+		let adjustedEndDate = endDate;
+		if (typeof task.recurrence === "string" && task.recurrence.includes("FREQ=YEARLY")) {
+			// For yearly tasks, look ahead ~2.2 years to ensure we find at least one occurrence
+			const lookAheadDays = 800;
+			adjustedEndDate = new Date(
+				startDate.getTime() + lookAheadDays * 24 * 60 * 60 * 1000
+			);
+		}
+		const recurringDates = generateRecurringInstances(task, startDate, adjustedEndDate);
+
+		// Filter instances to only show those within the original visible date range
+		// Compare by date only (not time) since FullCalendar boundaries are at midnight local time
+		// but RRule generates occurrences at the task's scheduled time in UTC (issue #1582)
+		const endDateOnly = formatDateForStorage(endDate);
+		for (const date of recurringDates) {
+			const instanceDate = formatDateForStorage(date);
+
+			// Skip instances outside the original visible range (for yearly tasks with extended look-ahead)
+			// Compare dates as strings (YYYY-MM-DD) to avoid timezone/time issues
+			if (instanceDate > endDateOnly) {
+				continue;
+			}
+
+			// Skip if conflicts with next scheduled occurrence
+			if (instanceDate === nextScheduledDate) {
+				continue;
+			}
+
+			if (
+				!shouldShowRecurringInstance(
+					task,
+					instanceDate,
+					showCompletedRecurringInstances,
+					showSkippedRecurringInstances
+				)
+			) {
+				continue;
+			}
+
+			const eventStart = hasOriginalTime ? `${instanceDate}T${templateTime}` : instanceDate;
+			const event = createRecurringEvent(task, eventStart, instanceDate, templateTime, plugin);
+			if (event) {
+				instances.push(event);
+				emittedInstanceDates.add(instanceDate);
+			}
+		}
+	}
+
+	for (const instanceDate of getRecordedRecurringInstanceDatesInRange(
+		task,
+		startDate,
+		endDate,
+		showCompletedRecurringInstances,
+		showSkippedRecurringInstances
+	)) {
+		if (emittedInstanceDates.has(instanceDate)) {
 			continue;
 		}
 
 		const eventStart = hasOriginalTime ? `${instanceDate}T${templateTime}` : instanceDate;
-		const event = createRecurringEvent(task, eventStart, instanceDate, templateTime, plugin);
-		if (event) instances.push(event);
+		const event = createRecordedRecurringInstanceEvent(
+			task,
+			eventStart,
+			instanceDate,
+			templateTime,
+			plugin
+		);
+		if (event) {
+			instances.push(event);
+			emittedInstanceDates.add(instanceDate);
+		}
 	}
 
 	return instances;
 }
 
+function getRecordedRecurringInstanceDatesInRange(
+	task: TaskInfo,
+	startDate: Date,
+	endDate: Date,
+	showCompletedRecurringInstances: boolean,
+	showSkippedRecurringInstances: boolean
+): string[] {
+	const startDateOnly = formatDateForStorage(startDate);
+	const endDateOnly = formatDateForStorage(endDate);
+	const dates = new Set<string>();
+
+	if (showCompletedRecurringInstances) {
+		for (const date of task.complete_instances || []) {
+			if (date >= startDateOnly && date <= endDateOnly) {
+				dates.add(date);
+			}
+		}
+	}
+
+	if (showSkippedRecurringInstances) {
+		for (const date of task.skipped_instances || []) {
+			if (date >= startDateOnly && date <= endDateOnly) {
+				dates.add(date);
+			}
+		}
+	}
+
+	return [...dates].sort();
+}
+
+function shouldShowRecurringInstance(
+	task: TaskInfo,
+	instanceDate: string,
+	showCompletedRecurringInstances: boolean,
+	showSkippedRecurringInstances: boolean
+): boolean {
+	if (!showCompletedRecurringInstances && task.complete_instances?.includes(instanceDate)) {
+		return false;
+	}
+
+	if (!showSkippedRecurringInstances && task.skipped_instances?.includes(instanceDate)) {
+		return false;
+	}
+
+	return true;
+}
+
 /**
  * Create timeblock calendar event
  */
-export function createTimeblockEvent(timeblock: TimeBlock, date: string, defaultColor = "#6366f1"): CalendarEvent {
+export function createTimeblockEvent(
+	timeblock: TimeBlock,
+	date: string,
+	defaultColor = "#6366f1"
+): CalendarEvent {
 	const startDateTime = `${date}T${timeblock.startTime}:00`;
 	const endDateTime = `${date}T${timeblock.endTime}:00`;
 
-	const backgroundColor = timeblock.color || defaultColor;
-	const borderColor = timeblock.color || defaultColor;
+	const backgroundColor = normalizeThemeColor(timeblock.color || defaultColor, "#6366f1");
+	const borderColor = backgroundColor;
 
 	return {
 		id: `timeblock-${timeblock.id}`,
@@ -846,16 +1078,23 @@ export function createTimeblockEvent(timeblock: TimeBlock, date: string, default
 /**
  * Validate and extract timeblocks from cached frontmatter
  */
-function extractTimeblocksFromCache(frontmatter: any, path: string): TimeBlock[] {
-	if (!frontmatter?.timeblocks || !Array.isArray(frontmatter.timeblocks)) {
+function extractTimeblocksFromCache(frontmatter: unknown, path: string): TimeBlock[] {
+	const frontmatterData = frontmatter as FrontmatterWithTimeblocks | null | undefined;
+	if (!frontmatterData?.timeblocks || !Array.isArray(frontmatterData.timeblocks)) {
 		return [];
 	}
 
 	const validTimeblocks: TimeBlock[] = [];
-	for (const tb of frontmatter.timeblocks) {
+	for (const tb of frontmatterData.timeblocks) {
+		const timeblock = tb as Partial<TimeBlock> | null;
 		// Basic validation - must have id, startTime, endTime
-		if (tb && typeof tb.id === "string" && typeof tb.startTime === "string" && typeof tb.endTime === "string") {
-			validTimeblocks.push(tb as TimeBlock);
+		if (
+			timeblock &&
+			typeof timeblock.id === "string" &&
+			typeof timeblock.startTime === "string" &&
+			typeof timeblock.endTime === "string"
+		) {
+			validTimeblocks.push(timeblock as TimeBlock);
 		}
 	}
 	return validTimeblocks;
@@ -866,7 +1105,7 @@ function extractTimeblocksFromCache(frontmatter: any, path: string): TimeBlock[]
  * Uses metadataCache for performance - no file reads required
  */
 // Cache for daily notes to avoid repeated getAllDailyNotes() calls
-let _dailyNotesCache: Record<string, any> | null = null;
+let _dailyNotesCache: Record<string, TFile> | null = null;
 let _dailyNotesCacheTime = 0;
 const DAILY_NOTES_CACHE_TTL = 5000; // 5 seconds
 
@@ -878,7 +1117,7 @@ export async function generateTimeblockEvents(
 	try {
 		// Use cached daily notes if available and fresh
 		const now = Date.now();
-		if (!_dailyNotesCache || (now - _dailyNotesCacheTime) > DAILY_NOTES_CACHE_TTL) {
+		if (!_dailyNotesCache || now - _dailyNotesCacheTime > DAILY_NOTES_CACHE_TTL) {
 			_dailyNotesCache = getAllDailyNotes();
 			_dailyNotesCacheTime = now;
 		}
@@ -894,16 +1133,24 @@ export async function generateTimeblockEvents(
 		) {
 			const dateString = formatDateForStorage(currentUTC);
 			const currentDate = new Date(`${dateString}T12:00:00`);
-			const moment = (window as any).moment(currentDate);
-			const dailyNote = getDailyNote(moment, allDailyNotes);
+			const dailyNote = getDailyNote(getWindowMoment(currentDate), allDailyNotes);
 
 			if (dailyNote) {
 				// Use metadataCache instead of reading file
 				const cache = plugin.app.metadataCache.getFileCache(dailyNote);
 				if (cache?.frontmatter) {
-					const timeblocks = extractTimeblocksFromCache(cache.frontmatter, dailyNote.path);
+					const timeblocks = extractTimeblocksFromCache(
+						cache.frontmatter,
+						dailyNote.path
+					);
 					for (const timeblock of timeblocks) {
-						events.push(createTimeblockEvent(timeblock, dateString, plugin.settings.calendarViewSettings.defaultTimeblockColor));
+						events.push(
+							createTimeblockEvent(
+								timeblock,
+								dateString,
+								plugin.settings.calendarViewSettings.defaultTimeblockColor
+							)
+						);
 					}
 				}
 			}
@@ -911,7 +1158,11 @@ export async function generateTimeblockEvents(
 
 		return events;
 	} catch (error) {
-		console.error("Error getting timeblock events:", error);
+		tasknotesLogger.error("Error getting timeblock events:", {
+			category: "provider",
+			operation: "getting-timeblock-events",
+			error: error,
+		});
 		return [];
 	}
 }
@@ -965,6 +1216,8 @@ export async function generateCalendarEvents(
 		showScheduledToDueSpan = false,
 		showTimeEntries = true,
 		showRecurring = true,
+		showCompletedRecurringInstances = true,
+		showSkippedRecurringInstances = true,
 		showICSEvents = true,
 		showTimeblocks = false,
 		visibleStart,
@@ -973,53 +1226,82 @@ export async function generateCalendarEvents(
 
 	const events: CalendarEvent[] = [];
 
+	const addStandaloneDateEvents = (
+		task: TaskInfo,
+		includeScheduled: boolean,
+		allowScheduledToDueSpan: boolean
+	): void => {
+		let showedSpan = false;
+		if (allowScheduledToDueSpan && showScheduledToDueSpan && task.scheduled && task.due) {
+			const spanEvents = createScheduledToDueSpanEvents(
+				task,
+				plugin,
+				visibleStart,
+				visibleEnd
+			);
+			if (spanEvents.length > 0) {
+				events.push(...spanEvents);
+				showedSpan = true;
+			}
+		}
+
+		if (showedSpan) {
+			return;
+		}
+
+		if (includeScheduled && task.scheduled) {
+			if (isDateInVisibleRange(task.scheduled, visibleStart, visibleEnd, task.timeEstimate)) {
+				const scheduledEvent = createScheduledEvent(task, plugin);
+				if (scheduledEvent) events.push(scheduledEvent);
+			}
+		}
+
+		if (showDue && task.due) {
+			if (isDateInVisibleRange(task.due, visibleStart, visibleEnd)) {
+				const dueEvent = createDueEvent(task, plugin);
+				if (dueEvent) events.push(dueEvent);
+			}
+		}
+	};
+
 	for (const task of tasks) {
 		try {
 			// Handle recurring tasks
 			if (task.recurrence) {
-				if (!task.scheduled) continue;
+				let includeStandaloneScheduled = showScheduled;
+				let allowScheduledToDueSpan = true;
 
-				if (showRecurring && visibleStart && visibleEnd) {
-					const recurringEvents = generateRecurringTaskInstances(
-						task,
-						visibleStart,
-						visibleEnd,
-						plugin
-					);
-					events.push(...recurringEvents);
+				if (
+					(showRecurring ||
+						showCompletedRecurringInstances ||
+						showSkippedRecurringInstances) &&
+					visibleStart &&
+					visibleEnd
+				) {
+					if (task.scheduled) {
+						const recurringEvents = generateRecurringTaskInstances(
+							task,
+							visibleStart,
+							visibleEnd,
+							plugin,
+							{
+								showCompletedRecurringInstances,
+								showSkippedRecurringInstances,
+								showProjectedRecurringInstances: showRecurring,
+							}
+						);
+						events.push(...recurringEvents);
+						if (showRecurring) {
+							includeStandaloneScheduled = false;
+							allowScheduledToDueSpan = false;
+						}
+					}
 				}
+
+				addStandaloneDateEvents(task, includeStandaloneScheduled, allowScheduledToDueSpan);
 			} else {
 				// Handle non-recurring tasks with date range filtering
-				// Check if we should show a span event (replaces individual scheduled/due for this task)
-				let showedSpan = false;
-				if (showScheduledToDueSpan && task.scheduled && task.due) {
-					const spanEvent = createScheduledToDueSpanEvent(task, plugin);
-					if (spanEvent) {
-						// Check if span is in visible range (use scheduled date for range check)
-						if (isDateInVisibleRange(task.scheduled, visibleStart, visibleEnd) ||
-							isDateInVisibleRange(task.due, visibleStart, visibleEnd)) {
-							events.push(spanEvent);
-							showedSpan = true;
-						}
-					}
-				}
-
-				// Only show individual scheduled/due events if we didn't show a span
-				if (!showedSpan) {
-					if (showScheduled && task.scheduled) {
-						if (isDateInVisibleRange(task.scheduled, visibleStart, visibleEnd, task.timeEstimate)) {
-							const scheduledEvent = createScheduledEvent(task, plugin);
-							if (scheduledEvent) events.push(scheduledEvent);
-						}
-					}
-
-					if (showDue && task.due) {
-						if (isDateInVisibleRange(task.due, visibleStart, visibleEnd)) {
-							const dueEvent = createDueEvent(task, plugin);
-							if (dueEvent) events.push(dueEvent);
-						}
-					}
-				}
+				addStandaloneDateEvents(task, showScheduled, true);
 			}
 
 			// Add time entry events with date range filtering
@@ -1035,7 +1317,10 @@ export async function generateCalendarEvents(
 		} catch (error) {
 			// Log error but continue processing other tasks
 			// This prevents a single task with invalid dates from breaking the entire calendar
-			console.warn(`[TaskNotes][Calendar] Error processing task "${task.title}" (${task.path}):`, error);
+			tasknotesLogger.warn(
+				`[TaskNotes][Calendar] Error processing task "${task.title}" (${task.path}):`,
+				{ category: "provider", operation: "processing-task", error: error }
+			);
 		}
 	}
 
@@ -1068,9 +1353,9 @@ export async function handleTimeblockCreation(
 	start: Date,
 	end: Date,
 	allDay: boolean,
-	plugin: TaskNotesPlugin
+	plugin: TaskNotesPlugin,
+	onCreated?: (result: TimeblockCreationResult) => void | Promise<void>
 ): Promise<void> {
-
 	// Don't create timeblocks for all-day selections
 	if (allDay) {
 		new Notice(
@@ -1087,6 +1372,7 @@ export async function handleTimeblockCreation(
 		date,
 		startTime,
 		endTime,
+		onCreated,
 	});
 
 	modal.open();
@@ -1101,19 +1387,16 @@ export async function handleTimeEntryCreation(
 	allDay: boolean,
 	plugin: TaskNotesPlugin
 ): Promise<void> {
-
 	// Don't create time entries for all-day selections
 	if (allDay) {
-		new Notice(
-			plugin.i18n.translate("modals.timeEntry.mustHaveSpecificTime")
-		);
+		new Notice(plugin.i18n.translate("modals.timeEntry.mustHaveSpecificTime"));
 		return;
 	}
 
 	try {
 		// Get all tasks
 		const allTasks = await plugin.cacheManager.getAllTasks();
-		const unarchivedTasks = allTasks.filter((task: any) => !task.archived);
+		const unarchivedTasks = allTasks.filter((task) => !task.archived);
 
 		if (unarchivedTasks.length === 0) {
 			new Notice(plugin.i18n.translate("modals.timeEntry.noTasksAvailable"));
@@ -1121,53 +1404,64 @@ export async function handleTimeEntryCreation(
 		}
 
 		// Open task selector modal
-		openTaskSelector(plugin, unarchivedTasks, async (selectedTask: any) => {
-			if (selectedTask) {
-				try {
-					// Calculate duration
-					const durationMinutes = Math.round(
-						(end.getTime() - start.getTime()) / 60000
-					);
+		openTaskSelector(plugin, unarchivedTasks, (selectedTask: TaskInfo) => {
+			void (async () => {
+				if (selectedTask) {
+					try {
+						// Calculate duration
+						const durationMinutes = Math.round(
+							(end.getTime() - start.getTime()) / 60000
+						);
 
-					// Create new time entry
-					const newEntry = {
-						startTime: start.toISOString(),
-						endTime: end.toISOString(),
-						description: "",
-					};
+						// Create new time entry
+						const newEntry = {
+							startTime: start.toISOString(),
+							endTime: end.toISOString(),
+							description: "",
+						};
 
-					// Add to task's time entries
-					const updatedTimeEntries = [...(selectedTask.timeEntries || []), newEntry].map(
-						(entry) => {
-							const sanitizedEntry = { ...entry };
+						// Add to task's time entries
+						const updatedTimeEntries = [
+							...(selectedTask.timeEntries || []),
+							newEntry,
+						].map((entry) => {
+							const sanitizedEntry: Record<string, unknown> = { ...entry };
 							delete sanitizedEntry.duration;
-							return sanitizedEntry;
-						}
-					);
+							return sanitizedEntry as typeof entry;
+						});
 
-					// Save to file
-					await plugin.taskService.updateTask(selectedTask, {
-						timeEntries: updatedTimeEntries,
-					});
+						// Save to file
+						await plugin.taskService.updateTask(selectedTask, {
+							timeEntries: updatedTimeEntries,
+						});
 
-					// Note: updateTask in TaskService already triggers EVENT_TASK_UPDATED internally
-					// We just need to trigger EVENT_DATA_CHANGED
+						// Note: updateTask in TaskService already triggers EVENT_TASK_UPDATED internally
+						// We just need to trigger EVENT_DATA_CHANGED
 						plugin.emitter.trigger(EVENT_DATA_CHANGED);
 
-					new Notice(
-						plugin.i18n.translate("modals.timeEntry.created", {
-							taskTitle: selectedTask.title,
-							duration: durationMinutes.toString(),
-						})
-					);
-				} catch (error) {
-					console.error("Error creating time entry:", error);
-					new Notice(plugin.i18n.translate("modals.timeEntry.createFailed"));
+						new Notice(
+							plugin.i18n.translate("modals.timeEntry.created", {
+								taskTitle: selectedTask.title,
+								duration: durationMinutes.toString(),
+							})
+						);
+					} catch (error) {
+						tasknotesLogger.error("Error creating time entry:", {
+							category: "provider",
+							operation: "creating-time-entry",
+							error: error,
+						});
+						new Notice(plugin.i18n.translate("modals.timeEntry.createFailed"));
+					}
 				}
-			}
+			})();
 		});
 	} catch (error) {
-		console.error("Error opening task selector for time entry:", error);
+		tasknotesLogger.error("Error opening task selector for time entry:", {
+			category: "provider",
+			operation: "opening-task-selector-time-entry",
+			error: error,
+		});
 		new Notice(plugin.i18n.translate("modals.timeEntry.createFailed"));
 	}
 }
@@ -1176,20 +1470,38 @@ export async function handleTimeEntryCreation(
  * Handle timeblock drop (move to new date/time)
  */
 export async function handleTimeblockDrop(
-	dropInfo: any,
+	dropInfo: CalendarMutationInfo,
 	timeblock: TimeBlock,
 	originalDate: string,
-	plugin: TaskNotesPlugin
+	plugin: TaskNotesPlugin,
+	copyRequested = false
 ): Promise<void> {
-
 	try {
 		const newStart = dropInfo.event.start;
 		const newEnd = dropInfo.event.end;
+		if (!newStart || !newEnd) {
+			dropInfo.revert();
+			return;
+		}
 
 		// Calculate new date and times
 		const newDate = format(newStart, "yyyy-MM-dd");
 		const newStartTime = format(newStart, "HH:mm");
 		const newEndTime = format(newEnd, "HH:mm");
+
+		if (copyRequested) {
+			await copyTimeblockToDailyNote(
+				plugin.app,
+				newDate,
+				timeblock,
+				newStartTime,
+				newEndTime
+			);
+			dropInfo.revert();
+			plugin.emitter.trigger(EVENT_DATA_CHANGED);
+			new Notice("Timeblock duplicated successfully");
+			return;
+		}
 
 		// Update timeblock in daily notes
 		await updateTimeblockInDailyNote(
@@ -1202,9 +1514,13 @@ export async function handleTimeblockDrop(
 		);
 
 		new Notice("Timeblock moved successfully");
-	} catch (error: any) {
-		console.error("Error moving timeblock:", error);
-		new Notice(`Failed to move timeblock: ${error.message}`);
+	} catch (error: unknown) {
+		tasknotesLogger.error("Error moving timeblock:", {
+			category: "provider",
+			operation: "moving-timeblock",
+			error: error,
+		});
+		new Notice(`Failed to move timeblock: ${getErrorMessage(error)}`);
 		dropInfo.revert();
 	}
 }
@@ -1213,12 +1529,11 @@ export async function handleTimeblockDrop(
  * Handle timeblock resize (change duration)
  */
 export async function handleTimeblockResize(
-	resizeInfo: any,
+	resizeInfo: CalendarMutationInfo,
 	timeblock: TimeBlock,
 	originalDate: string,
 	plugin: TaskNotesPlugin
 ): Promise<void> {
-
 	try {
 		const start = resizeInfo.event.start;
 		const end = resizeInfo.event.end;
@@ -1243,9 +1558,13 @@ export async function handleTimeblockResize(
 		);
 
 		new Notice("Timeblock duration updated");
-	} catch (error: any) {
-		console.error("Error resizing timeblock:", error);
-		new Notice(`Failed to resize timeblock: ${error.message}`);
+	} catch (error: unknown) {
+		tasknotesLogger.error("Error resizing timeblock:", {
+			category: "provider",
+			operation: "resizing-timeblock",
+			error: error,
+		});
+		new Notice(`Failed to resize timeblock: ${getErrorMessage(error)}`);
 		resizeInfo.revert();
 	}
 }
@@ -1260,7 +1579,6 @@ export async function showTimeblockInfoModal(
 	plugin: TaskNotesPlugin,
 	onChange?: () => void
 ): Promise<void> {
-
 	const modal = new TimeblockInfoModal(
 		plugin.app,
 		plugin,
@@ -1280,8 +1598,9 @@ export function applyTimeblockStyling(element: HTMLElement, timeblock: TimeBlock
 	element.setAttribute("data-timeblock-id", timeblock.id || "");
 
 	// Add visual styling for timeblocks
-	element.style.borderStyle = "solid";
-	element.style.borderWidth = "2px";
+	element.classList.remove("tn-static-border-style-dashed-12296c91");
+	element.classList.add("tn-static-border-style-solid-11080b69");
+	element.classList.add("tn-static-border-width-2px-a1222254");
 	element.classList.add("fc-timeblock-event");
 }
 
@@ -1317,33 +1636,52 @@ export function addTaskHoverPreview(
 	});
 }
 
+export interface DateTitleClickOptions {
+	createIfMissing?: boolean;
+}
+
 /**
  * Handle clicking on a date title to open/create daily note
  */
-export async function handleDateTitleClick(date: Date, plugin: TaskNotesPlugin): Promise<void> {
+export async function handleDateTitleClick(
+	date: Date,
+	plugin: TaskNotesPlugin,
+	options: DateTitleClickOptions = {}
+): Promise<void> {
 	try {
+		const { createIfMissing = true } = options;
+
 		// Check if Daily Notes plugin is enabled
 		if (!appHasDailyNotesPluginLoaded()) {
 			new Notice(
-				"Daily Notes core plugin is not enabled. Please enable it in Settings > Core plugins."
+				"Daily notes core plugin is not enabled. Please enable it in settings > core plugins."
 			);
 			return;
 		}
 
 		// Convert date to moment for the API
-		const moment = (window as any).moment(date);
+		const moment = getWindowMoment(date);
 
 		// Get all daily notes to check if one exists for this date
 		const allDailyNotes = getAllDailyNotes();
 		let dailyNote = getDailyNote(moment, allDailyNotes);
 
 		if (!dailyNote) {
+			if (!createIfMissing) {
+				new Notice(plugin.i18n.translate("views.basesCalendar.notices.noDailyNoteForDate"));
+				return;
+			}
+
 			// Daily note doesn't exist, create it
 			try {
 				dailyNote = await createDailyNote(moment);
 			} catch (error) {
 				const errorMessage = error instanceof Error ? error.message : String(error);
-				console.error("Failed to create daily note:", error);
+				tasknotesLogger.error("Failed to create daily note:", {
+					category: "provider",
+					operation: "create-daily-note",
+					error: error,
+				});
 				new Notice(`Failed to create daily note: ${errorMessage}`);
 				return;
 			}
@@ -1355,9 +1693,62 @@ export async function handleDateTitleClick(date: Date, plugin: TaskNotesPlugin):
 		}
 	} catch (error) {
 		const errorMessage = error instanceof Error ? error.message : String(error);
-		console.error("Failed to navigate to daily note:", error);
+		tasknotesLogger.error("Failed to navigate to daily note:", {
+			category: "provider",
+			operation: "navigate-daily-note",
+			error: error,
+		});
 		new Notice(`Failed to navigate to daily note: ${errorMessage}`);
 	}
+}
+
+type DateTitleClickHandler = (date: Date, plugin: TaskNotesPlugin) => Promise<void> | void;
+
+/**
+ * FullCalendar does not always decorate the single-day time grid header as a
+ * nav link, because clicking it would normally navigate to the same view/date.
+ * TaskNotes uses date-header clicks for daily-note navigation, so wire that
+ * header explicitly while leaving the built-in navLink behavior alone elsewhere.
+ */
+export function attachDailyNoteHeaderLink(
+	headerCell: HTMLElement,
+	date: Date,
+	viewType: string,
+	plugin: TaskNotesPlugin,
+	handleClick: DateTitleClickHandler = handleDateTitleClick
+): void {
+	if (viewType !== "timeGridDay") {
+		return;
+	}
+
+	const linkEl =
+		headerCell.querySelector<HTMLElement>(".fc-col-header-cell-cushion") || headerCell;
+	const title = `Go to ${format(date, "d MMMM yyyy")}`;
+
+	linkEl.setAttribute("data-navlink", "");
+	linkEl.setAttribute("title", title);
+	linkEl.setAttribute("aria-label", title);
+	linkEl.classList.add("tasknotes-calendar-daily-note-link");
+	linkEl.dataset.tasknotesDailyNoteDate = date.toISOString();
+
+	if (linkEl.matches("a") && !linkEl.getAttribute("href")) {
+		linkEl.setAttribute("href", "#");
+	}
+
+	if (linkEl.dataset.tasknotesDailyNoteLinkAttached === "true") {
+		return;
+	}
+
+	linkEl.dataset.tasknotesDailyNoteLinkAttached = "true";
+	linkEl.addEventListener("click", (event) => {
+		event.preventDefault();
+		event.stopPropagation();
+		const target = event.currentTarget as HTMLElement | null;
+		const targetDate = target?.dataset.tasknotesDailyNoteDate
+			? new Date(target.dataset.tasknotesDailyNoteDate)
+			: date;
+		void handleClick(targetDate, plugin);
+	});
 }
 
 /**

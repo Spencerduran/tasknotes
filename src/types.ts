@@ -1,3 +1,5 @@
+import type { TAbstractFile } from "obsidian";
+
 // View types (active views)
 export const MINI_CALENDAR_VIEW_TYPE = "tasknotes-mini-calendar-view";
 export const TASK_LIST_VIEW_TYPE = "tasknotes-task-list-view";
@@ -25,6 +27,13 @@ export const EVENT_TIMEBLOCKING_TOGGLED = "timeblocking-toggled";
 export const EVENT_TIMEBLOCK_UPDATED = "timeblock-updated";
 export const EVENT_TIMEBLOCK_DELETED = "timeblock-deleted";
 export const EVENT_DATE_CHANGED = "date-changed";
+
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
+
+export interface JsonObject {
+	[key: string]: JsonValue;
+}
 
 // Calendar colorization modes
 export type ColorizeMode = "tasks" | "notes" | "daily";
@@ -119,6 +128,7 @@ export type FilterProperty =
 	| "dateModified"
 	// Boolean properties
 	| "archived"
+	| "hasSubtasks"
 	| "dependencies.isBlocked"
 	| "dependencies.isBlocking"
 	// Numeric properties
@@ -328,6 +338,13 @@ export const FILTER_PROPERTIES: PropertyDefinition[] = [
 		supportedOperators: ["is-checked", "is-not-checked"],
 		valueInputType: "none",
 	},
+	{
+		id: "hasSubtasks",
+		label: "Has Subtasks",
+		category: "boolean",
+		supportedOperators: ["is-checked", "is-not-checked"],
+		valueInputType: "none",
+	},
 
 	// Numeric properties
 	{
@@ -457,13 +474,17 @@ export interface TaskInfo {
 	dateModified?: string; // Last modification date (ISO timestamp)
 	icsEventId?: string[]; // Links to ICS calendar event IDs
 	googleCalendarEventId?: string; // Google Calendar event ID for sync
+	googleCalendarExceptionEventId?: string; // Detached Google Calendar event ID for a moved recurring occurrence
+	googleCalendarExceptionOriginalScheduled?: string; // Original recurring date replaced by the current moved occurrence
+	googleCalendarMovedOriginalDates?: string[]; // Original recurring dates excluded after moved occurrences are resolved
 	reminders?: Reminder[]; // Task reminders
-	customProperties?: Record<string, any>; // Custom properties from Bases or other sources
-	basesData?: any; // Raw Bases data for formula computation (internal use)
+	customProperties?: Record<string, unknown>; // Custom properties from Bases or other sources
+	basesData?: unknown; // Raw Bases data for formula computation (internal use)
 	blockedBy?: TaskDependency[]; // Dependencies that must be satisfied before this task can start
 	blocking?: string[]; // Task paths that this task is blocking
 	isBlocked?: boolean; // True if any blocking dependency is incomplete
 	isBlocking?: boolean; // True if this task blocks at least one other task
+	hasSubtasks?: boolean; // True if another task references this task as a project
 	details?: string; // Optional task body content
 	sortOrder?: string; // LexoRank string for ordering within column
 }
@@ -472,7 +493,7 @@ export interface TaskCreationData extends Partial<TaskInfo> {
 	details?: string; // Optional details/description for file content
 	parentNote?: string; // Optional parent note name/path for template variable
 	creationContext?: "inline-conversion" | "manual-creation" | "modal-inline-creation" | "api" | "import" | "ics-event"; // Context for folder determination
-	customFrontmatter?: Record<string, any>; // Custom frontmatter properties (including user fields)
+	customFrontmatter?: Record<string, unknown>; // Custom frontmatter properties (including user fields)
 }
 
 export interface TimeEntry {
@@ -570,10 +591,10 @@ export interface DailyNoteFrontmatter {
 
 // Event handler types
 export interface FileEventHandlers {
-	modify?: (file: any) => void;
-	delete?: (file: any) => void;
-	rename?: (file: any, oldPath: string) => void;
-	create?: (file: any) => void;
+	modify?: (file: TAbstractFile) => void;
+	delete?: (file: TAbstractFile) => void;
+	rename?: (file: TAbstractFile, oldPath: string) => void;
+	create?: (file: TAbstractFile) => void;
 }
 
 // Pomodoro types
@@ -677,6 +698,9 @@ export interface FieldMapping {
 	icsEventId: string; // For linking to ICS calendar events (stored as array in frontmatter)
 	icsEventTag: string; // Tag used for ICS event-related content
 	googleCalendarEventId: string; // For Google Calendar sync (stores event ID)
+	googleCalendarExceptionEventId: string; // Detached Google Calendar event ID for moved recurring occurrences
+	googleCalendarExceptionOriginalScheduled: string; // Original recurring date replaced by the current moved occurrence
+	googleCalendarMovedOriginalDates: string; // Historical moved recurring dates excluded from the master event
 	reminders: string; // For task reminders
 	sortOrder: string; // Numeric ordering within column (lower = higher)
 }
@@ -688,6 +712,8 @@ export interface StatusConfig {
 	color: string; // Hex color for UI elements
 	icon?: string; // Optional Lucide icon name (e.g., "circle", "check", "clock")
 	isCompleted: boolean; // Whether this counts as "done"
+	excludeFromCycle?: boolean; // Whether status-dot cycling should skip this status
+	nextStatus?: string; // Optional status value to use when cycling forward from this status
 	order: number; // Sort order (for cycling)
 	autoArchive: boolean; // Whether to auto-archive tasks with this status
 	autoArchiveDelay: number; // Minutes to wait before auto-archiving
@@ -698,6 +724,7 @@ export interface PriorityConfig {
 	value: string; // What gets written to YAML
 	label: string; // What displays in UI
 	color: string; // Hex color for indicators
+	icon?: string; // Optional Lucide icon name for task card indicators
 	weight: number; // For sorting (higher = more important)
 }
 
@@ -746,11 +773,12 @@ export interface CalendarViewPreferences {
 	showTimeblocks?: boolean;
 	headerCollapsed?: boolean;
 	showAllDaySlot?: boolean;
+	showTimeGrid?: boolean;
 }
 
 // All view-specific preferences
 export interface ViewPreferences {
-	[viewType: string]: any; // Can be CalendarViewPreferences or other view-specific types
+	[viewType: string]: unknown; // Can be CalendarViewPreferences or other view-specific types
 }
 
 // ICS Subscription types
@@ -813,7 +841,7 @@ export interface WebhookConfig {
 	lastTriggered?: string;
 	failureCount: number;
 	successCount: number;
-	transformFile?: string; // Optional path to transformation file (.js or .json)
+	transformFile?: string; // Optional path to a JSON transformation file
 	corsHeaders?: boolean; // Whether to include custom headers (false for Discord, Slack, etc.)
 }
 
@@ -824,14 +852,14 @@ export interface WebhookPayload {
 		name: string;
 		path?: string;
 	};
-	data: any;
+	data: unknown;
 }
 
 export interface WebhookDelivery {
 	id: string;
 	webhookId: string;
 	event: WebhookEvent;
-	payload: WebhookPayload;
+	payload: unknown;
 	status: "pending" | "success" | "failed";
 	attempts: number;
 	lastAttempt?: string;
@@ -847,9 +875,34 @@ export interface PendingAutoArchive {
 	statusValue: string;
 }
 
+export interface PendingGoogleCalendarDeletion {
+	taskPath: string;
+	calendarId: string;
+	eventId: string;
+	createdAt: number;
+	attempts: number;
+	lastAttemptAt?: number;
+	lastError?: string;
+}
+
+export interface GoogleCalendarEventIndexEntry {
+	taskPath: string;
+	calendarId: string;
+	eventId: string;
+	updatedAt: number;
+}
+
+export interface PendingGoogleCalendarSync {
+	taskPath: string;
+	requestedAt: number;
+	attempts: number;
+	lastAttemptAt?: number;
+	lastError?: string;
+}
+
 // Webhook notification interface for loose coupling
 export interface IWebhookNotifier {
-	triggerWebhook(event: WebhookEvent, data: any): Promise<void>;
+	triggerWebhook(event: WebhookEvent, data: unknown): Promise<void>;
 }
 
 // OAuth types

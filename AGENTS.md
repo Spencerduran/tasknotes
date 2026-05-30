@@ -9,7 +9,7 @@ This is an Obsidian plugin. The plugin ID is `tasknotes`.
 npm run build:test
 
 # After building, reload the plugin in the running Obsidian instance
-obsidian plugin:reload id=tasknotes vault=test
+obsidian vault=test plugin:reload id=tasknotes
 ```
 
 Always run both commands after making changes. Obsidian must be running for the CLI to work.
@@ -18,19 +18,19 @@ Always run both commands after making changes. Obsidian must be running for the 
 
 ```bash
 # Check for JavaScript errors after reload
-obsidian dev:errors vault=test
+obsidian vault=test dev:errors
 
 # View console output
-obsidian dev:console vault=test
+obsidian vault=test dev:console
 
 # Run JavaScript in the Obsidian context
-obsidian dev:eval code="app.vault.getFiles().length" vault=test
+obsidian vault=test eval code="app.vault.getFiles().length"
 
 # Take a screenshot to verify UI changes
-obsidian dev:screenshot path=screenshot.png vault=test
+obsidian vault=test dev:screenshot path=screenshot.png
 
 # Open developer tools
-obsidian dev:open vault=test
+obsidian vault=test devtools
 ```
 
 ## Other Build Commands
@@ -42,8 +42,29 @@ npm run typecheck     # TypeScript type checking only
 npm run build         # Production build (without copying to vault)
 ```
 
+Ensure all code changes pass linting checks. Do not weaken linting rules in order to get changes to pass. 
+
 ---
 
 When you make changes, update docs/releases/unreleased.md. If your changes are related to a GitHub issue or PR, include acknowledgement of the individual who opened the issue or submitted the PR. Do not update unreleased.md for the addition of tests; unreleased.md is user-facing. 
 
 You may update `.ops/` files locally as you work on items, but do not commit `.ops/` files. `.ops/` is local-only working state.
+
+## Investigating issues
+
+When investigating issues, you should try your best to reproduce them first. You can do a lot with the obsidian cli tool. If you have a theory about what is causing an issue, test that theory.
+
+Not all reported issues will require changes to the code, and not all feature requests need to be implemented; Bases are very powerful, but can be difficult to navigate. If something is not working, or is being asked for, figure out if it is--or can be--achieved through Bases first.
+
+## Prepare for a release. 
+
+When asked to prepare for a release: 
+
+1. Run through the @I18N_GUIDE.md and make sure translations are up-to-date (and in their target language--not English placeholders). 
+2. Make sure ALL `npm run test` tests are passing. 
+3. Make sure there are no linting errors.
+4. Make sure all items in @docs/releases/unreleased.md thank the correct issue/pr opener (double check), as well as those who have commented on the issue/pr. Make sure the copy is appropriate--it is user facing so it should not be overly technical. Make sure it is free from anything that resembles marketing copy. do not thank callumalpass 
+5. Move the body of unreleased.md to <VERSION NUMBER>.md, following the pattern of previous released. Leave the comments that explain unreleased.md inside unreleased.md.
+6. Update @manifest.json and @package.json. 
+7. Commit changes as \"release <VERSION NUMBER>\" (you can choose the version number unless it is specified). 
+8. Tag the commit. (Just version number, no 'v' prefix. 

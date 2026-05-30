@@ -1,4 +1,13 @@
-import { App, TFile, parseLinktext } from "obsidian";
+import type { App, TFile } from "obsidian";
+import { createTaskNotesLogger } from "./tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Utils/LinkUtils" });
+
+function parseLinkPath(linkText: string): string {
+	const subpathIndex = linkText.search(/[#^]/);
+	const path = subpathIndex === -1 ? linkText : linkText.slice(0, subpathIndex);
+	return path.trim();
+}
 
 /**
  * Parse a link string (wikilink or markdown) to extract the path.
@@ -19,24 +28,26 @@ export function parseLinkToPath(linkText: string): string {
 		try {
 			inner = decodeURIComponent(inner);
 		} catch (error) {
-			console.debug("Failed to decode URI component:", inner, error);
+			tasknotesLogger.debug("Failed to decode URI component:", {
+				category: "internal",
+				operation: "decode-uri-component",
+				details: { value: inner },
+				error: error,
+			});
 		}
 
-		const parsed = parseLinktext(inner);
-		return hasMdExt ? inner : parsed.path || inner;
+		const parsedPath = parseLinkPath(inner);
+		return hasMdExt ? inner : parsedPath || inner;
 	}
 
 	// Handle wikilinks: [[path]] or [[path|alias]]
 	if (trimmed.startsWith("[[") && trimmed.endsWith("]]")) {
 		const inner = trimmed.slice(2, -2).trim();
 
-		// Manually strip alias if present
-		// parseLinktext doesn't always handle aliases correctly 
-		const pipeIndex = inner.indexOf('|');
+		// Manually strip alias if present.
+		const pipeIndex = inner.indexOf("|");
 		const pathOnly = pipeIndex !== -1 ? inner.substring(0, pipeIndex) : inner;
-		const parsed = parseLinktext(pathOnly);
-
-		return parsed.path;
+		return parseLinkPath(pathOnly);
 	}
 
 	// Handle markdown links: [text](path)
@@ -56,12 +67,16 @@ export function parseLinkToPath(linkText: string): string {
 			linkPath = decodeURIComponent(linkPath);
 		} catch (error) {
 			// If decoding fails, use the original path
-			console.debug("Failed to decode URI component:", linkPath, error);
+			tasknotesLogger.debug("Failed to decode URI component:", {
+				category: "internal",
+				operation: "decode-uri-component",
+				details: { value: linkPath },
+				error: error,
+			});
 		}
 
-		// Use parseLinktext to handle subpaths/headings
-		const parsed = parseLinktext(linkPath);
-		return hasMdExt ? linkPath : parsed.path;
+		const parsedPath = parseLinkPath(linkPath);
+		return hasMdExt ? linkPath : parsedPath;
 	}
 
 	// Not a link format, return as-is
@@ -85,12 +100,14 @@ export function getProjectDisplayName(projectValue: string, app?: App): string {
 	if (markdownMatch) {
 		const displayText = markdownMatch[1].trim();
 		const rawPath = markdownMatch[2].trim();
+		const linkPath = parseLinkToPath(rawPath);
+		const resolvedDisplayName = getResolvedProjectDisplayName(linkPath, app, displayText);
+		if (resolvedDisplayName) {
+			return resolvedDisplayName;
+		}
 		if (displayText) {
 			return displayText;
 		}
-		const linkPath = parseLinkToPath(rawPath);
-		const resolved = app?.metadataCache.getFirstLinkpathDest(linkPath, "");
-		if (resolved) return resolved.basename;
 		const cleanPath = linkPath.replace(/\.md$/i, "");
 		const parts = cleanPath.split("/");
 		return parts[parts.length - 1] || cleanPath;
@@ -104,10 +121,10 @@ export function getProjectDisplayName(projectValue: string, app?: App): string {
 			const alias = linkContent.slice(pipeIndex + 1).trim();
 			if (alias) return alias;
 		}
-		const parsed = parseLinktext(linkContent.split("|")[0] || linkContent);
-		const linkPath = parsed.path || parseLinkToPath(trimmed);
-		const resolved = app?.metadataCache.getFirstLinkpathDest(linkPath, "");
-		if (resolved) return resolved.basename;
+		const linkPath =
+			parseLinkPath(linkContent.split("|")[0] || linkContent) || parseLinkToPath(trimmed);
+		const resolvedDisplayName = getResolvedProjectDisplayName(linkPath, app);
+		if (resolvedDisplayName) return resolvedDisplayName;
 		const cleanPath = linkPath.replace(/\.md$/i, "");
 		const parts = cleanPath.split("/");
 		return parts[parts.length - 1] || cleanPath;
@@ -115,6 +132,54 @@ export function getProjectDisplayName(projectValue: string, app?: App): string {
 
 	// Plain text
 	return trimmed;
+}
+
+function getResolvedProjectDisplayName(
+	linkPath: string,
+	app?: App,
+	displayText?: string
+): string | null {
+	const resolved = app?.metadataCache.getFirstLinkpathDest(linkPath, "");
+	if (!resolved) return null;
+
+	const frontmatterTitle = getResolvedFileTitle(resolved, app);
+	if (frontmatterTitle && shouldUseResolvedTitle(displayText, resolved, linkPath)) {
+		return frontmatterTitle;
+	}
+
+	return displayText?.trim() || resolved.basename;
+}
+
+function getResolvedFileTitle(file: TFile, app?: App): string | null {
+	const cache =
+		app?.metadataCache.getFileCache(file) ??
+		(
+			app?.metadataCache as App["metadataCache"] & {
+				getCache?: (path: string) => { frontmatter?: Record<string, unknown> } | null;
+			}
+		)?.getCache?.(file.path);
+	const title = cache?.frontmatter?.title;
+	return typeof title === "string" && title.trim().length > 0 ? title.trim() : null;
+}
+
+function shouldUseResolvedTitle(
+	displayText: string | undefined,
+	file: TFile,
+	linkPath: string
+): boolean {
+	const normalizedDisplay = displayText?.trim() || "";
+	if (!normalizedDisplay) return true;
+
+	const pathWithoutExtension = file.path.replace(/\.md$/i, "");
+	const linkPathWithoutExtension = linkPath.replace(/\.md$/i, "");
+	return new Set([
+		file.name,
+		file.basename,
+		file.path,
+		pathWithoutExtension,
+		linkPath,
+		linkPathWithoutExtension,
+	]).has(normalizedDisplay);
 }
 
 /**
@@ -162,7 +227,7 @@ export function generateLink(
 		link += `|${alias}`;
 	}
 
-	link += ']]';
+	link += "]]";
 	return link;
 }
 

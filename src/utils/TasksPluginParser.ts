@@ -1,4 +1,7 @@
 import { parseDateToUTC, isPastDate, isToday, formatDateForStorage } from "./dateUtils";
+import { createTaskNotesLogger } from "./tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Utils/TasksPluginParser" });
 
 export interface ParsedTaskData {
 	title: string;
@@ -17,6 +20,7 @@ export interface ParsedTaskData {
 		days_of_week?: string[];
 		day_of_month?: number;
 		month_of_year?: number;
+		raw?: string;
 	};
 	timeEstimate?: number;
 	tags?: string[];
@@ -47,11 +51,22 @@ export class TasksPluginParser {
 		RECURRENCE: /🔁\s*([^📅⏳🛫➕✅⏫🔼⏬🔁#]+?)(?=\s*[📅⏳🛫➕✅⏫🔼⏬🔁#]|$)/gu,
 	};
 
-	// Tag pattern for hashtags (includes hyphens for tags like #my-tag)
-	private static readonly TAG_PATTERN = /#[\w/-]+/g;
+	// Tag pattern for hashtags, including Unicode letters/marks and hyphens.
+	private static readonly TAG_PATTERN = /#[\p{L}\p{N}\p{M}_/-]+/gu;
+
+	// Context pattern for @context markers used in inline task text.
+	private static readonly CONTEXT_PATTERN = /@[\p{L}\p{N}\p{M}_/-]+/gu;
 
 	// Checkbox pattern for markdown tasks (supports both bullet points and numbered lists)
 	private static readonly CHECKBOX_PATTERN = /^(\s*(?:[-*+]|\d+\.)\s+\[)([ xX])(\]\s+)(.*)/;
+
+	private static stripBlockquoteMarkers(line: string): string {
+		let content = line.trim();
+		while (/^>\s*/.test(content)) {
+			content = content.replace(/^>\s*/, "");
+		}
+		return content;
+	}
 
 	/**
 	 * Parse a line of text to extract Tasks plugin format data
@@ -75,7 +90,7 @@ export class TasksPluginParser {
 			};
 		}
 
-		const trimmedLine = line.trim();
+		const trimmedLine = this.stripBlockquoteMarkers(line);
 
 		// Check if this is a checkbox task line
 		const checkboxMatch = trimmedLine.match(this.CHECKBOX_PATTERN);
@@ -162,6 +177,9 @@ export class TasksPluginParser {
 			// Extract tags
 			const tags = this.extractTags(workingContent);
 
+			// Extract contexts
+			const contexts = this.extractContexts(workingContent);
+
 			// Remove all emoji patterns and tags to get clean title
 			const title = this.extractCleanTitle(workingContent);
 
@@ -201,6 +219,7 @@ export class TasksPluginParser {
 				recurrence,
 				recurrenceData,
 				tags: tags.length > 0 ? tags : undefined,
+				contexts: contexts.length > 0 ? contexts : undefined,
 				projects: undefined, // TasksPlugin format doesn't have projects, only NLP fallback does
 				isCompleted,
 			};
@@ -254,7 +273,11 @@ export class TasksPluginParser {
 				}
 			}
 		} catch (error) {
-			console.debug("Error extracting date:", error);
+			tasknotesLogger.debug("Error extracting date:", {
+				category: "validation",
+				operation: "extracting-date",
+				error: error,
+			});
 		}
 
 		return undefined;
@@ -283,7 +306,7 @@ export class TasksPluginParser {
 	 */
 	private static extractRecurrence(content: string): {
 		recurrence?: string;
-		recurrenceData?: any;
+		recurrenceData?: ParsedTaskData["recurrenceData"];
 	} {
 		// Create a fresh regex to avoid global state issues
 		const freshPattern = new RegExp(this.EMOJI_PATTERNS.RECURRENCE.source, "g");
@@ -359,7 +382,7 @@ export class TasksPluginParser {
 
 		try {
 			// Create a fresh regex to avoid global state issues
-			const freshPattern = new RegExp(this.TAG_PATTERN.source, "g");
+			const freshPattern = new RegExp(this.TAG_PATTERN.source, this.TAG_PATTERN.flags);
 			const tags: string[] = [];
 			let match;
 
@@ -375,13 +398,54 @@ export class TasksPluginParser {
 
 			return tags;
 		} catch (error) {
-			console.debug("Error extracting tags:", error);
+			tasknotesLogger.debug("Error extracting tags:", {
+				category: "validation",
+				operation: "extracting-tags",
+				error: error,
+			});
 			return [];
 		}
 	}
 
 	/**
-	 * Extract clean title by removing all emoji patterns and tags
+	 * Extract contexts from content
+	 */
+	private static extractContexts(content: string): string[] {
+		// Validate input
+		if (typeof content !== "string") {
+			return [];
+		}
+
+		try {
+			const freshPattern = new RegExp(
+				this.CONTEXT_PATTERN.source,
+				this.CONTEXT_PATTERN.flags
+			);
+			const contexts: string[] = [];
+			let match;
+
+			while ((match = freshPattern.exec(content)) !== null) {
+				if (match[0]) {
+					const context = match[0].substring(1);
+					if (context && !contexts.includes(context)) {
+						contexts.push(context);
+					}
+				}
+			}
+
+			return contexts;
+		} catch (error) {
+			tasknotesLogger.debug("Error extracting contexts:", {
+				category: "validation",
+				operation: "extracting-contexts",
+				error: error,
+			});
+			return [];
+		}
+	}
+
+	/**
+	 * Extract clean title by removing all emoji patterns, tags, and contexts
 	 */
 	private static extractCleanTitle(content: string): string {
 		// Validate input
@@ -399,16 +463,39 @@ export class TasksPluginParser {
 					cleanContent = cleanContent.replace(freshPattern, "");
 				} catch (error) {
 					// If regex fails, continue with other patterns
-					console.debug("Error applying emoji pattern:", error);
+					tasknotesLogger.debug("Error applying emoji pattern:", {
+						category: "validation",
+						operation: "applying-emoji-pattern",
+						error: error,
+					});
 				}
 			});
 
 			// Remove tags using fresh regex instance
 			try {
-				const tagPattern = new RegExp(this.TAG_PATTERN.source, "g");
+				const tagPattern = new RegExp(this.TAG_PATTERN.source, this.TAG_PATTERN.flags);
 				cleanContent = cleanContent.replace(tagPattern, "");
 			} catch (error) {
-				console.debug("Error removing tags from title:", error);
+				tasknotesLogger.debug("Error removing tags from title:", {
+					category: "validation",
+					operation: "removing-tags-title",
+					error: error,
+				});
+			}
+
+			// Remove contexts using fresh regex instance
+			try {
+				const contextPattern = new RegExp(
+					this.CONTEXT_PATTERN.source,
+					this.CONTEXT_PATTERN.flags
+				);
+				cleanContent = cleanContent.replace(contextPattern, "");
+			} catch (error) {
+				tasknotesLogger.debug("Error removing contexts from title:", {
+					category: "validation",
+					operation: "removing-contexts-title",
+					error: error,
+				});
 			}
 
 			// Clean up extra whitespace and validate result
@@ -421,7 +508,11 @@ export class TasksPluginParser {
 
 			return cleaned;
 		} catch (error) {
-			console.debug("Error extracting clean title:", error);
+			tasknotesLogger.debug("Error extracting clean title:", {
+				category: "validation",
+				operation: "extracting-clean-title",
+				error: error,
+			});
 			return "Untitled Task";
 		}
 	}
@@ -457,7 +548,11 @@ export class TasksPluginParser {
 				}
 			});
 		} catch (error) {
-			console.debug("Error validating Tasks plugin format:", error);
+			tasknotesLogger.debug("Error validating Tasks plugin format:", {
+				category: "validation",
+				operation: "validating-tasks-plugin-format",
+				error: error,
+			});
 			return false;
 		}
 	}

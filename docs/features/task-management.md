@@ -13,6 +13,8 @@ You can create and edit tasks in a variety of ways. The primary method is throug
 
 When creating a task, the title will be automatically sanitized to remove any characters that are forbidden in filenames.
 
+For existing tasks, the **Quick actions for current task** command opens a keyboard-searchable action palette. It includes status, priority, time-tracking, archive, edit, and date actions, including built-in due and scheduled date presets such as today, tomorrow, this weekend, next week, and next month.
+
 TaskNotes also supports **Natural Language Creation**, which allows you to create tasks by typing descriptions in plain English. The built-in parser can extract structured data from phrases like "Buy groceries tomorrow at 3pm @home #errands high priority."
 
 In most workflows, users combine both approaches: fast capture with natural language, then occasional structured edits in the modal when more precision is needed.
@@ -25,6 +27,8 @@ The natural language input field includes auto-suggestion functionality that act
 - **#** - Shows available tags from existing tasks
 - **+** - Shows files from your vault as project suggestions
 - **\*** - Shows available status options (configurable trigger in Settings → Features)
+
+In task creation and edit fields, focusing the tags or contexts input also opens the available suggestions immediately, so you can pick from the current vocabulary without typing a first character.
 
 #### Project Suggestions
 
@@ -87,6 +91,8 @@ When typing the status trigger character (default `*`) in the natural language i
 ![Status Auto-Suggestion](../assets/auto-suggest-status.gif)
 
 Status suggestions allow quick selection of statuses when creating tasks. For example, typing `*in` shows "In Progress" as a suggestion if that's one of your configured statuses.
+
+Clicking a task card's status indicator cycles through statuses in the order configured under **Settings → Task Properties → Status**. A status can optionally define a specific **Next status** for forward cycling; otherwise TaskNotes uses the configured order. Statuses marked **Skip when cycling** are left out of the ordered click cycle, but remain available through menus, suggestions, direct edits, and explicit next-status jumps.
 
 Additionally, you can convert any line type in your notes to TaskNotes using the **Instant Conversion** feature. This works with checkboxes, bullet points, numbered lists, blockquotes, headers, and plain text lines.
 

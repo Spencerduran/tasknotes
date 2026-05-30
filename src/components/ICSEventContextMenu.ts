@@ -1,4 +1,4 @@
-import { Notice, TFile } from "obsidian";
+import { Notice, TAbstractFile, TFile } from "obsidian";
 import TaskNotesPlugin from "../main";
 import { ICSEvent } from "../types";
 import { ICSEventInfoModal } from "../modals/ICSEventInfoModal";
@@ -6,6 +6,10 @@ import { ICSNoteCreationModal } from "../modals/ICSNoteCreationModal";
 import { openFileSelector } from "../modals/FileSelectorModal";
 import { SafeAsync } from "../utils/safeAsync";
 import { ContextMenu } from "./ContextMenu";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+import { showNotice } from "../ui/notifications";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Components/ICSEventContextMenu" });
 
 export interface ICSEventContextMenuOptions {
 	icsEvent: ICSEvent;
@@ -79,7 +83,7 @@ export class ICSEventContextMenu {
 				.setTitle(this.t("contextMenus.ics.linkNote"))
 				.setIcon("link")
 				.onClick(() => {
-					this.linkExistingNote();
+					void this.linkExistingNote();
 				})
 		);
 
@@ -94,7 +98,7 @@ export class ICSEventContextMenu {
 					try {
 						await navigator.clipboard.writeText(icsEvent.title);
 						new Notice(this.t("contextMenus.ics.notices.copyTitleSuccess"));
-					} catch (error) {
+					} catch {
 						new Notice(this.t("contextMenus.ics.notices.copyFailure"));
 					}
 				})
@@ -110,7 +114,7 @@ export class ICSEventContextMenu {
 						try {
 							await navigator.clipboard.writeText(icsEvent.location || "");
 							new Notice(this.t("contextMenus.ics.notices.copyLocationSuccess"));
-						} catch (error) {
+						} catch {
 							new Notice(this.t("contextMenus.ics.notices.copyFailure"));
 						}
 					})
@@ -127,7 +131,7 @@ export class ICSEventContextMenu {
 						try {
 							await navigator.clipboard.writeText(icsEvent.url || "");
 							new Notice(this.t("contextMenus.ics.notices.copyUrlSuccess"));
-						} catch (error) {
+						} catch {
 							new Notice(this.t("contextMenus.ics.notices.copyFailure"));
 						}
 					})
@@ -144,7 +148,7 @@ export class ICSEventContextMenu {
 					try {
 						await navigator.clipboard.writeText(markdown);
 						new Notice(this.t("contextMenus.ics.notices.copyMarkdownSuccess"));
-					} catch (error) {
+					} catch {
 						new Notice(this.t("contextMenus.ics.notices.copyFailure"));
 					}
 				})
@@ -174,6 +178,7 @@ export class ICSEventContextMenu {
 			},
 			{
 				errorMessage: this.t("contextMenus.ics.notices.taskCreateFailure"),
+				noticeHandler: showNotice,
 			}
 		);
 	}
@@ -184,20 +189,26 @@ export class ICSEventContextMenu {
 				icsEvent: this.options.icsEvent,
 				subscriptionName:
 					this.options.subscriptionName || this.t("contextMenus.ics.subscriptionUnknown"),
-				onContentCreated: async (file: TFile) => {
-					new Notice(this.t("contextMenus.ics.notices.noteCreated"));
-					await this.options.plugin.app.workspace.getLeaf().openFile(file);
+				onContentCreated: (file: TFile) => {
+					void (async () => {
+						new Notice(this.t("contextMenus.ics.notices.noteCreated"));
+						await this.options.plugin.app.workspace.getLeaf().openFile(file);
 
-					// Trigger update callback if provided
-					if (this.options.onUpdate) {
-						this.options.onUpdate();
-					}
+						// Trigger update callback if provided
+						if (this.options.onUpdate) {
+							this.options.onUpdate();
+						}
+					})();
 				},
 			});
 
 			modal.open();
 		} catch (error) {
-			console.error("Error opening creation modal:", error);
+			tasknotesLogger.error("Error opening creation modal:", {
+				category: "provider",
+				operation: "opening-creation-modal",
+				error: error,
+			});
 			new Notice(this.t("contextMenus.ics.notices.creationFailure"));
 		}
 	}
@@ -205,37 +216,43 @@ export class ICSEventContextMenu {
 	private async linkExistingNote(): Promise<void> {
 		await SafeAsync.execute(
 			async () => {
-				openFileSelector(this.options.plugin, async (file) => {
-					if (!file) return;
+				openFileSelector(
+					this.options.plugin,
+					(file) => {
+						if (!(file instanceof TAbstractFile)) return;
 
-					await SafeAsync.execute(
-						async () => {
-							await this.options.plugin.icsNoteService.linkNoteToICS(
-								file.path,
-								this.options.icsEvent
-							);
-							new Notice(
-								this.t("contextMenus.ics.notices.linkSuccess", {
-									name: file.name,
-								})
-							);
+						void SafeAsync.execute(
+							async () => {
+								await this.options.plugin.icsNoteService.linkNoteToICS(
+									file.path,
+									this.options.icsEvent
+								);
+								new Notice(
+									this.t("contextMenus.ics.notices.linkSuccess", {
+										name: file.name,
+									})
+								);
 
-							// Trigger update callback if provided
-							if (this.options.onUpdate) {
-								this.options.onUpdate();
+								// Trigger update callback if provided
+								if (this.options.onUpdate) {
+									this.options.onUpdate();
+								}
+							},
+							{
+								errorMessage: this.t("contextMenus.ics.notices.linkFailure"),
+								noticeHandler: showNotice,
 							}
-						},
-						{
-							errorMessage: this.t("contextMenus.ics.notices.linkFailure"),
-						}
-					);
-				}, {
-					placeholder: "Search notes to link...",
-					filter: "markdown",
-				});
+						);
+					},
+					{
+						placeholder: "Search notes to link...",
+						filter: "markdown",
+					}
+				);
 			},
 			{
 				errorMessage: this.t("contextMenus.ics.notices.linkSelectionFailure"),
+				noticeHandler: showNotice,
 			}
 		);
 	}
@@ -254,9 +271,10 @@ export class ICSEventContextMenu {
 
 		const locale = this.getLocale();
 		// For all-day events with date-only format (YYYY-MM-DD), append T00:00:00 to parse as local midnight
-		const startDateStr = icsEvent.allDay && /^\d{4}-\d{2}-\d{2}$/.test(icsEvent.start)
-			? icsEvent.start + 'T00:00:00'
-			: icsEvent.start;
+		const startDateStr =
+			icsEvent.allDay && /^\d{4}-\d{2}-\d{2}$/.test(icsEvent.start)
+				? icsEvent.start + "T00:00:00"
+				: icsEvent.start;
 		const startDate = new Date(startDateStr);
 		const dateFormatter = new Intl.DateTimeFormat(locale, {
 			weekday: "long",
@@ -276,7 +294,7 @@ export class ICSEventContextMenu {
 			});
 			if (icsEvent.end) {
 				const endDateStr = /^\d{4}-\d{2}-\d{2}$/.test(icsEvent.end)
-					? icsEvent.end + 'T00:00:00'
+					? icsEvent.end + "T00:00:00"
 					: icsEvent.end;
 				const endDate = new Date(endDateStr);
 				dateText += ` - ${timeFormatter.format(endDate)}`;

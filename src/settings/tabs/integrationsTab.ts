@@ -1,8 +1,10 @@
 import { Notice, Platform, Modal, Setting, setIcon, App } from "obsidian";
 import TaskNotesPlugin from "../../main";
-import { WebhookConfig } from "../../types";
+import type { WebhookConfig, WebhookEvent } from "../../types";
+import type { ICSIntegrationSettings } from "../../types/settings";
 import { TranslationKey } from "../../i18n";
 import { loadAPIEndpoints } from "../../api/loadAPIEndpoints";
+import { GOOGLE_CALENDAR_CONSTANTS } from "../../services/constants";
 import {
 	createSettingGroup,
 	configureTextSetting,
@@ -11,8 +13,10 @@ import {
 	configureNumberSetting,
 	configureButtonSetting,
 	createHelpText,
+	runAsyncSettingCallback,
 } from "../components/settingHelpers";
 import { showConfirmationModal } from "../../modals/ConfirmationModal";
+import { isCalendarIntegrationDisabledOnMobile } from "../../utils/calendarIntegration";
 import {
 	createCard,
 	createStatusBadge,
@@ -24,7 +28,13 @@ import {
 	createInfoBadge,
 	showCardEmptyState,
 	normalizeCalendarUrl,
+	createThemeColorInput,
+	readThemeColorInput,
+	type CardSection,
 } from "../components/CardComponent";
+import { createTaskNotesLogger } from "../../utils/tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Settings/Tabs/IntegrationsTab" });
 
 // interface WebhookItem extends ListEditorItem, WebhookConfig {}
 // interface ICSSubscriptionItem extends ListEditorItem {
@@ -70,6 +80,79 @@ function getRelativeTime(
 	}
 }
 
+function getErrorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+type ICSNoteFilenameFormat = ICSIntegrationSettings["icsNoteFilenameFormat"];
+
+const ICS_NOTE_FILENAME_FORMATS: readonly ICSNoteFilenameFormat[] = [
+	"title",
+	"zettel",
+	"timestamp",
+	"custom",
+];
+
+function isICSNoteFilenameFormat(value: string): value is ICSNoteFilenameFormat {
+	return ICS_NOTE_FILENAME_FORMATS.some((format) => format === value);
+}
+
+function formatDefaultReminderMinutes(value: number | number[] | null | undefined): string {
+	if (Array.isArray(value)) {
+		return value.filter((minutes) => minutes > 0).join(", ");
+	}
+	return typeof value === "number" && value > 0 ? value.toString() : "";
+}
+
+function parseDefaultReminderMinutes(value: string): number | number[] | null {
+	const minutes = value
+		.split(/[,\s]+/)
+		.map((part) => Math.trunc(Number(part.trim())))
+		.filter((part) => Number.isFinite(part) && part > 0)
+		.map((part) => Math.min(part, GOOGLE_CALENDAR_CONSTANTS.MAX_REMINDER_MINUTES));
+
+	const uniqueMinutes = Array.from(new Set(minutes));
+	if (uniqueMinutes.length === 0) {
+		return null;
+	}
+	if (uniqueMinutes.length === 1) {
+		return uniqueMinutes[0];
+	}
+	return uniqueMinutes;
+}
+
+const WEBHOOK_EVENT_OPTIONS: ReadonlyArray<{
+	id: WebhookEvent;
+	label: string;
+	desc: string;
+}> = [
+	{ id: "task.created", label: "Task Created", desc: "When new tasks are created" },
+	{ id: "task.updated", label: "Task Updated", desc: "When tasks are modified" },
+	{ id: "task.completed", label: "Task Completed", desc: "When tasks are marked complete" },
+	{ id: "task.deleted", label: "Task Deleted", desc: "When tasks are deleted" },
+	{ id: "task.archived", label: "Task Archived", desc: "When tasks are archived" },
+	{ id: "task.unarchived", label: "Task Unarchived", desc: "When tasks are unarchived" },
+	{ id: "time.started", label: "Time Started", desc: "When time tracking starts" },
+	{ id: "time.stopped", label: "Time Stopped", desc: "When time tracking stops" },
+	{ id: "pomodoro.started", label: "Pomodoro Started", desc: "When pomodoro sessions begin" },
+	{
+		id: "pomodoro.completed",
+		label: "Pomodoro Completed",
+		desc: "When pomodoro sessions finish",
+	},
+	{
+		id: "pomodoro.interrupted",
+		label: "Pomodoro Interrupted",
+		desc: "When pomodoro sessions are stopped",
+	},
+	{
+		id: "recurring.instance.completed",
+		label: "Recurring Instance Completed",
+		desc: "When recurring task instances complete",
+	},
+	{ id: "reminder.triggered", label: "Reminder Triggered", desc: "When task reminders activate" },
+];
+
 /**
  * Renders the Integrations tab - external connections and API settings
  */
@@ -82,6 +165,9 @@ export function renderIntegrationsTab(
 
 	const translate = (key: TranslationKey, params?: Record<string, string | number>) =>
 		plugin.i18n.translate(key, params);
+	const calendarIntegrationDisabledOnMobile = isCalendarIntegrationDisabledOnMobile(
+		plugin.settings
+	);
 
 	// mdbase-spec Section
 	createSettingGroup(
@@ -101,7 +187,9 @@ export function renderIntegrationsTab(
 					},
 				});
 				const descEl = setting.descEl;
-				descEl.createSpan({ text: translate("settings.integrations.mdbaseSpec.enable.description") + " " });
+				descEl.createSpan({
+					text: translate("settings.integrations.mdbaseSpec.enable.description") + " ",
+				});
 				const link = descEl.createEl("a", {
 					text: translate("settings.integrations.mdbaseSpec.learnMore"),
 					href: "https://mdbase.dev",
@@ -119,15 +207,44 @@ export function renderIntegrationsTab(
 		},
 		(group) => {
 			group.addSetting((setting) => {
-				setting.setDesc("Connect your Google Calendar or Microsoft Outlook to sync events directly into TaskNotes.");
+				setting.setDesc(
+					"Connect your Google calendar or Microsoft outlook to sync events directly into tasknotes."
+				);
 				const descEl = setting.descEl;
-				descEl.createSpan({ text: " You'll need to create OAuth credentials with Google and/or Microsoft. This takes approximately 15 minutes for initial setup. " });
+				descEl.createSpan({
+					text: " You'll need to create OAuth credentials with Google and/or Microsoft. This takes approximately 15 minutes for initial setup. ",
+				});
 				const link = descEl.createEl("a", {
-					text: "View Calendar Setup Guide",
+					text: "View calendar setup guide",
 					href: "https://callumalpass.github.io/tasknotes/calendar-setup",
 				});
 				link.setAttr("target", "_blank");
 			});
+
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate("settings.integrations.mobileCalendar.disable.name"),
+						desc: translate("settings.integrations.mobileCalendar.disable.description"),
+						getValue: () => plugin.settings.disableCalendarOnMobile,
+						setValue: async (value: boolean) => {
+							plugin.settings.disableCalendarOnMobile = value;
+							save();
+							if (Platform.isMobile) {
+								renderIntegrationsTab(container, plugin, save);
+							}
+						},
+					})
+			);
+
+			if (calendarIntegrationDisabledOnMobile) {
+				group.addSetting((setting) => {
+					setting.setName(translate("settings.integrations.mobileCalendar.status.name"));
+					setting.setDesc(
+						translate("settings.integrations.mobileCalendar.status.description")
+					);
+				});
+			}
 		}
 	);
 
@@ -139,12 +256,12 @@ export function renderIntegrationsTab(
 		googleCalendarContainer.empty();
 
 		if (!plugin.oauthService) {
-			const errorCard = createCard(googleCalendarContainer, {
+			createCard(googleCalendarContainer, {
 				header: {
 					primaryText: "Google Calendar",
 					secondaryText: "OAuth service not available",
-					meta: [createStatusBadge("Error", "inactive")]
-				}
+					meta: [createStatusBadge("Error", "inactive")],
+				},
 			});
 			return;
 		}
@@ -158,11 +275,11 @@ export function renderIntegrationsTab(
 			const timeAgo = connectedDate ? getRelativeTime(connectedDate, translate) : "";
 
 			// Create info displays
-			const connectedInfo = document.createElement("div");
+			const connectedInfo = activeDocument.createElement("div");
 			connectedInfo.className = "tasknotes-calendar-info";
 			connectedInfo.textContent = connectedDate ? `Connected ${timeAgo}` : "Connected";
 
-			const lastRefreshInfo = document.createElement("div");
+			const lastRefreshInfo = activeDocument.createElement("div");
 			lastRefreshInfo.className = "tasknotes-calendar-info";
 			if (connection.lastRefreshed) {
 				const lastRefreshDate = new Date(connection.lastRefreshed);
@@ -175,20 +292,22 @@ export function renderIntegrationsTab(
 				collapsible: true,
 				defaultCollapsed: false,
 				colorIndicator: {
-					color: "#4285F4" // Google blue
+					color: "#4285F4", // Google blue
 				},
 				header: {
 					primaryText: "Google Calendar",
 					secondaryText: "OAuth 2.0 Connection",
-					meta: [createStatusBadge("Connected", "active")]
+					meta: [createStatusBadge("Connected", "active")],
 				},
 				content: {
-					sections: [{
-						rows: [
-							{ label: "Status:", input: connectedInfo },
-							{ label: "Sync:", input: lastRefreshInfo }
-						]
-					}]
+					sections: [
+						{
+							rows: [
+								{ label: "Status:", input: connectedInfo },
+								{ label: "Sync:", input: lastRefreshInfo },
+							],
+						},
+					],
 				},
 				actions: {
 					buttons: [
@@ -200,14 +319,18 @@ export function renderIntegrationsTab(
 								try {
 									if (plugin.googleCalendarService) {
 										await plugin.googleCalendarService.refresh();
-										new Notice("Google Calendar refreshed successfully");
-										renderGoogleCalendarCard(); // Re-render to update timestamp
+										new Notice("Google calendar refreshed successfully");
+										void renderGoogleCalendarCard(); // Re-render to update timestamp
 									}
 								} catch (error) {
-									console.error("Failed to refresh:", error);
-									new Notice("Failed to refresh Google Calendar");
+									tasknotesLogger.error("Failed to refresh:", {
+										category: "configuration",
+										operation: "refresh",
+										error: error,
+									});
+									new Notice("Failed to refresh Google calendar");
 								}
-							}
+							},
 						},
 						{
 							text: "Disconnect",
@@ -215,77 +338,95 @@ export function renderIntegrationsTab(
 							variant: "warning",
 							onClick: async () => {
 								try {
-									await plugin.oauthService!.disconnect("google");
-									new Notice("Disconnected from Google Calendar");
-									renderGoogleCalendarCard(); // Re-render to show disconnected state
+									const oauthService = plugin.oauthService;
+									if (!oauthService) return;
+									await oauthService.disconnect("google");
+									new Notice("Disconnected from Google calendar");
+									void renderGoogleCalendarCard(); // Re-render to show disconnected state
 								} catch (error) {
-									console.error("Failed to disconnect:", error);
-									new Notice("Failed to disconnect from Google Calendar");
+									tasknotesLogger.error("Failed to disconnect:", {
+										category: "configuration",
+										operation: "disconnect",
+										error: error,
+									});
+									new Notice("Failed to disconnect from Google calendar");
 								}
-							}
-						}
-					]
-				}
+							},
+						},
+					],
+				},
 			});
 		} else {
 			// Disconnected state card
-			const helpText = document.createElement("div");
+			const helpText = activeDocument.createElement("div");
 			helpText.className = "tasknotes-calendar-help";
-			helpText.innerHTML = "Connect your Google Calendar account to sync events directly into TaskNotes. Events will automatically refresh every 15 minutes.";
+			helpText.textContent =
+				"Connect your Google calendar account to sync events directly into tasknotes. Events will automatically refresh every 15 minutes.";
 
-				// Build sections and credential inputs
-				const sections: any[] = [
-					{
-						rows: [
-							{ label: "Info:", input: helpText, fullWidth: true }
-						]
-					}
-				];
+			// Build sections and credential inputs
+			const sections: CardSection[] = [
+				{
+					rows: [{ label: "Info:", input: helpText, fullWidth: true }],
+				},
+			];
 
-				const clientIdInput = createCardInput("text", "your-client-id.apps.googleusercontent.com", plugin.settings.googleOAuthClientId);
-				clientIdInput.addEventListener("blur", async () => {
+			const clientIdInput = createCardInput(
+				"text",
+				"your-client-id.apps.googleusercontent.com",
+				plugin.settings.googleOAuthClientId
+			);
+			clientIdInput.addEventListener("blur", () => {
+				runAsyncSettingCallback(async () => {
 					plugin.settings.googleOAuthClientId = clientIdInput.value.trim();
 					save();
 					if (plugin.oauthService) {
 						await plugin.oauthService.loadClientIds();
 					}
 				});
+			});
 
-				const clientSecretInput = createCardInput("text", "your-client-secret", plugin.settings.googleOAuthClientSecret);
-				clientSecretInput.setAttribute("type", "password");
-				clientSecretInput.addEventListener("blur", async () => {
+			const clientSecretInput = createCardInput(
+				"text",
+				"your-client-secret",
+				plugin.settings.googleOAuthClientSecret
+			);
+			clientSecretInput.setAttribute("type", "password");
+			clientSecretInput.addEventListener("blur", () => {
+				runAsyncSettingCallback(async () => {
 					plugin.settings.googleOAuthClientSecret = clientSecretInput.value.trim();
 					save();
 					if (plugin.oauthService) {
 						await plugin.oauthService.loadClientIds();
 					}
 				});
+			});
 
-				const credentialNote = document.createElement("div");
-				credentialNote.className = "tasknotes-credential-note";
-				credentialNote.textContent = "Enter your OAuth app credentials from Google Cloud Console.";
+			const credentialNote = activeDocument.createElement("div");
+			credentialNote.className = "tasknotes-credential-note";
+			credentialNote.textContent =
+				"Enter your OAUTH app credentials from Google cloud console.";
 
-				sections.push({
-					rows: [
-						{ label: "Client ID:", input: clientIdInput },
-						{ label: "Client Secret:", input: clientSecretInput },
-						{ label: "", input: credentialNote, fullWidth: true }
-					]
-				});
+			sections.push({
+				rows: [
+					{ label: "Client ID:", input: clientIdInput },
+					{ label: "Client Secret:", input: clientSecretInput },
+					{ label: "", input: credentialNote, fullWidth: true },
+				],
+			});
 
 			createCard(googleCalendarContainer, {
 				collapsible: true,
 				defaultCollapsed: false,
 				colorIndicator: {
-					color: "#9AA0A6" // Google gray
+					color: "#9AA0A6", // Google gray
 				},
 				header: {
 					primaryText: "Google Calendar",
 					secondaryText: "OAuth 2.0 Connection",
-					meta: [createStatusBadge("Not Connected", "inactive")]
+					meta: [createStatusBadge("Not Connected", "inactive")],
 				},
 				content: {
-					sections: sections
+					sections: sections,
 				},
 				actions: {
 					buttons: [
@@ -295,26 +436,34 @@ export function renderIntegrationsTab(
 							variant: "primary",
 							onClick: async () => {
 								try {
-									await plugin.oauthService!.authenticate("google");
-									new Notice("Google Calendar connected successfully!");
-									renderGoogleCalendarCard(); // Re-render to show connected state
+									const oauthService = plugin.oauthService;
+									if (!oauthService) return;
+									await oauthService.authenticate("google");
+									new Notice("Google calendar connected successfully!");
+									void renderGoogleCalendarCard(); // Re-render to show connected state
 								} catch (error) {
-									console.error("Failed to connect:", error);
-									new Notice(`Failed to connect: ${error.message}`);
+									tasknotesLogger.error("Failed to connect:", {
+										category: "configuration",
+										operation: "connect",
+										error: error,
+									});
+									new Notice(`Failed to connect: ${getErrorMessage(error)}`);
 								}
-							}
-						}
-					]
-				}
+							},
+						},
+					],
+				},
 			});
 		}
 	};
 
 	// Initial render
-	renderGoogleCalendarCard();
+	void renderGoogleCalendarCard();
 
 	// Microsoft Calendar container for card-based UI
-	const microsoftCalendarContainer = container.createDiv("microsoft-calendar-integration-container");
+	const microsoftCalendarContainer = container.createDiv(
+		"microsoft-calendar-integration-container"
+	);
 
 	// Check connection status and render card
 	const renderMicrosoftCalendarCard = async () => {
@@ -325,14 +474,16 @@ export function renderIntegrationsTab(
 				header: {
 					primaryText: "Microsoft Outlook Calendar",
 					secondaryText: "OAuth service not available",
-					meta: [createStatusBadge("Error", "inactive")]
-				}
+					meta: [createStatusBadge("Error", "inactive")],
+				},
 			});
 			return;
 		}
 
 		const isConnected = await plugin.oauthService.isConnected("microsoft");
-		const connection = isConnected ? await plugin.oauthService.getConnection("microsoft") : null;
+		const connection = isConnected
+			? await plugin.oauthService.getConnection("microsoft")
+			: null;
 
 		if (isConnected && connection) {
 			// Connected state card
@@ -340,117 +491,208 @@ export function renderIntegrationsTab(
 			const timeAgo = connectedDate ? getRelativeTime(connectedDate, translate) : "";
 
 			// Create info displays
-			const connectedInfo = document.createElement("div");
+			const connectedInfo = activeDocument.createElement("div");
 			connectedInfo.className = "tasknotes-calendar-info";
 			connectedInfo.textContent = connectedDate ? `Connected ${timeAgo}` : "Connected";
 
-			const lastRefreshInfo = document.createElement("div");
-			lastRefreshInfo.className = "tasknotes-calendar-info";
+			const tokenRefreshInfo = activeDocument.createElement("div");
+			tokenRefreshInfo.className = "tasknotes-calendar-info";
 			if (connection.lastRefreshed) {
 				const lastRefreshDate = new Date(connection.lastRefreshed);
-				lastRefreshInfo.textContent = `Last refreshed ${getRelativeTime(lastRefreshDate, translate)}`;
+				tokenRefreshInfo.textContent = `OAuth token refreshed ${getRelativeTime(lastRefreshDate, translate)}`;
 			} else {
-				lastRefreshInfo.textContent = "Never refreshed";
+				tokenRefreshInfo.textContent = "Token not refreshed yet";
+			}
+
+			const syncStatus = plugin.microsoftCalendarService?.getSyncStatus();
+			const syncInfo = activeDocument.createElement("div");
+			syncInfo.className = "tasknotes-calendar-info";
+			if (!plugin.microsoftCalendarService) {
+				syncInfo.addClass("tasknotes-calendar-info--warning");
+				syncInfo.textContent = "Calendar sync service not available";
+			} else if (syncStatus?.lastError) {
+				syncInfo.addClass("tasknotes-calendar-info--warning");
+				const attemptedAt = syncStatus.lastAttempt
+					? new Date(syncStatus.lastAttempt)
+					: null;
+				const attemptedText = attemptedAt
+					? ` ${getRelativeTime(attemptedAt, translate)}`
+					: "";
+				syncInfo.textContent = `Calendar sync failed${attemptedText}: ${syncStatus.lastError}`;
+			} else if (syncStatus?.lastSuccess) {
+				const lastSyncDate = new Date(syncStatus.lastSuccess);
+				syncInfo.textContent = `Calendar sync succeeded ${getRelativeTime(lastSyncDate, translate)} (${syncStatus.eventsLoaded} events)`;
+			} else if (syncStatus?.lastAttempt) {
+				const lastAttemptDate = new Date(syncStatus.lastAttempt);
+				syncInfo.textContent = `Calendar sync checked ${getRelativeTime(lastAttemptDate, translate)}`;
+			} else {
+				syncInfo.textContent = "Calendar events not refreshed yet";
+			}
+
+			const microsoftRows: CardSection["rows"] = [
+				{ label: "Status:", input: connectedInfo },
+				{ label: "Token:", input: tokenRefreshInfo },
+				{ label: "Sync:", input: syncInfo },
+			];
+
+			if (syncStatus?.calendarErrors.length) {
+				const errorInfo = activeDocument.createElement("div");
+				errorInfo.className = "tasknotes-calendar-info tasknotes-calendar-info--warning";
+				const firstError = syncStatus.calendarErrors[0];
+				const calendarLabel =
+					firstError.calendarName || firstError.calendarId || "Microsoft calendar";
+				errorInfo.textContent =
+					syncStatus.calendarErrors.length === 1
+						? `${calendarLabel}: ${firstError.message}`
+						: `${syncStatus.calendarErrors.length} calendars failed. First error: ${calendarLabel}: ${firstError.message}`;
+				microsoftRows.push({ label: "Issue:", input: errorInfo, fullWidth: true });
 			}
 
 			createCard(microsoftCalendarContainer, {
 				collapsible: true,
 				defaultCollapsed: false,
 				colorIndicator: {
-					color: "#0078D4" // Microsoft blue
+					color: "#0078D4", // Microsoft blue
 				},
 				header: {
 					primaryText: "Microsoft Outlook Calendar",
 					secondaryText: "OAuth 2.0 Connection",
-					meta: [createStatusBadge("Connected", "active")]
+					meta: [createStatusBadge("Connected", "active")],
 				},
 				content: {
-					sections: [{
-						rows: [
-							{ label: "Status:", input: connectedInfo },
-							{ label: "Sync:", input: lastRefreshInfo }
-						]
-					}]
+					sections: [
+						{
+							rows: microsoftRows,
+						},
+					],
 				},
 				actions: {
 					buttons: [
+						{
+							text: "Refresh Now",
+							icon: "refresh-cw",
+							variant: "primary",
+							onClick: async () => {
+								try {
+									if (plugin.microsoftCalendarService) {
+										await plugin.microsoftCalendarService.refresh();
+										const latestStatus =
+											plugin.microsoftCalendarService.getSyncStatus();
+										if (latestStatus.lastError) {
+											new Notice(
+												`Microsoft calendar refresh had errors: ${latestStatus.lastError}`
+											);
+										} else {
+											new Notice("Microsoft calendar refreshed successfully");
+										}
+										void renderMicrosoftCalendarCard();
+									}
+								} catch (error) {
+									tasknotesLogger.error("Failed to refresh:", {
+										category: "configuration",
+										operation: "refresh",
+										error: error,
+									});
+									new Notice(
+										`Failed to refresh Microsoft calendar: ${getErrorMessage(error)}`
+									);
+								}
+							},
+						},
 						{
 							text: "Disconnect",
 							icon: "log-out",
 							variant: "warning",
 							onClick: async () => {
 								try {
-									await plugin.oauthService!.disconnect("microsoft");
-									new Notice("Disconnected from Microsoft Calendar");
-									renderMicrosoftCalendarCard();
+									const oauthService = plugin.oauthService;
+									if (!oauthService) return;
+									await oauthService.disconnect("microsoft");
+									new Notice("Disconnected from Microsoft calendar");
+									void renderMicrosoftCalendarCard();
 								} catch (error) {
-									console.error("Failed to disconnect:", error);
-									new Notice("Failed to disconnect from Microsoft Calendar");
+									tasknotesLogger.error("Failed to disconnect:", {
+										category: "configuration",
+										operation: "disconnect",
+										error: error,
+									});
+									new Notice("Failed to disconnect from Microsoft calendar");
 								}
-							}
-						}
-					]
-				}
+							},
+						},
+					],
+				},
 			});
 		} else {
 			// Disconnected state card
-			const helpText = document.createElement("div");
+			const helpText = activeDocument.createElement("div");
 			helpText.className = "tasknotes-calendar-help";
-			helpText.innerHTML = "Connect your Microsoft Outlook calendar to sync events directly into TaskNotes.";
+			helpText.textContent =
+				"Connect your Microsoft outlook calendar to sync events directly into tasknotes.";
 
-				// Build sections and credential inputs
-				const sections: any[] = [
-					{
-						rows: [
-							{ label: "Info:", input: helpText, fullWidth: true }
-						]
-					}
-				];
+			// Build sections and credential inputs
+			const sections: CardSection[] = [
+				{
+					rows: [{ label: "Info:", input: helpText, fullWidth: true }],
+				},
+			];
 
-				const clientIdInput = createCardInput("text", "your-microsoft-client-id", plugin.settings.microsoftOAuthClientId);
-				clientIdInput.addEventListener("blur", async () => {
+			const clientIdInput = createCardInput(
+				"text",
+				"your-microsoft-client-id",
+				plugin.settings.microsoftOAuthClientId
+			);
+			clientIdInput.addEventListener("blur", () => {
+				runAsyncSettingCallback(async () => {
 					plugin.settings.microsoftOAuthClientId = clientIdInput.value.trim();
 					save();
 					if (plugin.oauthService) {
 						await plugin.oauthService.loadClientIds();
 					}
 				});
+			});
 
-				const clientSecretInput = createCardInput("text", "your-microsoft-client-secret", plugin.settings.microsoftOAuthClientSecret);
-				clientSecretInput.setAttribute("type", "password");
-				clientSecretInput.addEventListener("blur", async () => {
+			const clientSecretInput = createCardInput(
+				"text",
+				"your-microsoft-client-secret",
+				plugin.settings.microsoftOAuthClientSecret
+			);
+			clientSecretInput.setAttribute("type", "password");
+			clientSecretInput.addEventListener("blur", () => {
+				runAsyncSettingCallback(async () => {
 					plugin.settings.microsoftOAuthClientSecret = clientSecretInput.value.trim();
 					save();
 					if (plugin.oauthService) {
 						await plugin.oauthService.loadClientIds();
 					}
 				});
+			});
 
-				const credentialNote = document.createElement("div");
-				credentialNote.className = "tasknotes-credential-note";
-				credentialNote.textContent = "Enter your OAuth app credentials from Azure Portal.";
+			const credentialNote = activeDocument.createElement("div");
+			credentialNote.className = "tasknotes-credential-note";
+			credentialNote.textContent = "Enter your OAUTH app credentials from azure portal.";
 
-				sections.push({
-					rows: [
-						{ label: "Client ID:", input: clientIdInput },
-						{ label: "Client Secret:", input: clientSecretInput },
-						{ label: "", input: credentialNote, fullWidth: true }
-					]
-				});
+			sections.push({
+				rows: [
+					{ label: "Client ID:", input: clientIdInput },
+					{ label: "Client Secret:", input: clientSecretInput },
+					{ label: "", input: credentialNote, fullWidth: true },
+				],
+			});
 
 			createCard(microsoftCalendarContainer, {
 				collapsible: true,
 				defaultCollapsed: false,
 				colorIndicator: {
-					color: "#737373" // Microsoft gray
+					color: "#737373", // Microsoft gray
 				},
 				header: {
 					primaryText: "Microsoft Outlook Calendar",
 					secondaryText: "OAuth 2.0 Connection",
-					meta: [createStatusBadge("Not Connected", "inactive")]
+					meta: [createStatusBadge("Not Connected", "inactive")],
 				},
 				content: {
-					sections: sections
+					sections: sections,
 				},
 				actions: {
 					buttons: [
@@ -460,23 +702,29 @@ export function renderIntegrationsTab(
 							variant: "primary",
 							onClick: async () => {
 								try {
-									await plugin.oauthService!.authenticate("microsoft");
-									new Notice("Microsoft Calendar connected successfully!");
-									renderMicrosoftCalendarCard();
+									const oauthService = plugin.oauthService;
+									if (!oauthService) return;
+									await oauthService.authenticate("microsoft");
+									new Notice("Microsoft calendar connected successfully!");
+									void renderMicrosoftCalendarCard();
 								} catch (error) {
-									console.error("Failed to connect:", error);
-									new Notice(`Failed to connect: ${error.message}`);
+									tasknotesLogger.error("Failed to connect:", {
+										category: "configuration",
+										operation: "connect",
+										error: error,
+									});
+									new Notice(`Failed to connect: ${getErrorMessage(error)}`);
 								}
-							}
-						}
-					]
-				}
+							},
+						},
+					],
+				},
 			});
 		}
 	};
 
 	// Initial render
-	renderMicrosoftCalendarCard();
+	void renderMicrosoftCalendarCard();
 
 	// Google Calendar Task Export Section
 	createSettingGroup(
@@ -487,31 +735,50 @@ export function renderIntegrationsTab(
 		},
 		(group) => {
 			// Master toggle
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.enable.name"),
-					desc: translate("settings.integrations.googleCalendarExport.enable.description"),
-					getValue: () => plugin.settings.googleCalendarExport.enabled,
-					setValue: async (value: boolean) => {
-						plugin.settings.googleCalendarExport.enabled = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate("settings.integrations.googleCalendarExport.enable.name"),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.enable.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.enabled,
+						setValue: async (value: boolean) => {
+							plugin.settings.googleCalendarExport.enabled = value;
+							save();
+						},
+					})
 			);
 
 			// Target calendar dropdown (populated dynamically)
 			group.addSetting((setting) => {
-				setting.setName(translate("settings.integrations.googleCalendarExport.targetCalendar.name"));
-				setting.setDesc(translate("settings.integrations.googleCalendarExport.targetCalendar.description"));
+				setting.setName(
+					translate("settings.integrations.googleCalendarExport.targetCalendar.name")
+				);
+				setting.setDesc(
+					translate(
+						"settings.integrations.googleCalendarExport.targetCalendar.description"
+					)
+				);
 
 				const dropdown = setting.controlEl.createEl("select", {
 					cls: "dropdown",
 				});
-				dropdown.style.width = "200px";
+				dropdown.classList.remove(
+					"tn-static-width-100-0466783d",
+					"tn-static-width-12px-fbf353fb",
+					"tn-static-width-16px-7375d50b",
+					"tn-static-width-1px-aa77e27e",
+					"tn-static-width-60px-bd09c419",
+					"tn-static-width-80px-8573bae3"
+				);
+				dropdown.classList.add("tn-static-width-200px-2acaf3b5");
 
 				// Add placeholder option
-				const placeholderOption = dropdown.createEl("option", {
-					text: translate("settings.integrations.googleCalendarExport.targetCalendar.placeholder"),
+				dropdown.createEl("option", {
+					text: translate(
+						"settings.integrations.googleCalendarExport.targetCalendar.placeholder"
+					),
 					value: "",
 				});
 
@@ -522,12 +789,19 @@ export function renderIntegrationsTab(
 						dropdown.remove(1);
 					}
 
-					const isConnected = plugin.oauthService && await plugin.oauthService.isConnected("google");
+					const isConnected =
+						plugin.oauthService && (await plugin.oauthService.isConnected("google"));
 					if (isConnected && plugin.googleCalendarService) {
 						const calendars = plugin.googleCalendarService.getAvailableCalendars();
 						for (const cal of calendars) {
 							const option = dropdown.createEl("option", {
-								text: cal.summary + (cal.primary ? translate("settings.integrations.googleCalendarExport.targetCalendar.primarySuffix") : ""),
+								text:
+									cal.summary +
+									(cal.primary
+										? translate(
+												"settings.integrations.googleCalendarExport.targetCalendar.primarySuffix"
+											)
+										: ""),
 								value: cal.id,
 							});
 							if (cal.id === plugin.settings.googleCalendarExport.targetCalendarId) {
@@ -536,13 +810,15 @@ export function renderIntegrationsTab(
 						}
 					} else {
 						dropdown.createEl("option", {
-							text: translate("settings.integrations.googleCalendarExport.targetCalendar.connectFirst"),
+							text: translate(
+								"settings.integrations.googleCalendarExport.targetCalendar.connectFirst"
+							),
 							value: "",
 						});
 					}
 				};
 
-				populateCalendars();
+				void populateCalendars();
 
 				// Re-populate when calendar data is fetched after startup.
 				// Clean up the listener automatically when this settings control is detached.
@@ -580,216 +856,332 @@ export function renderIntegrationsTab(
 					subtree: true,
 				});
 
-				dropdown.addEventListener("change", async () => {
+				dropdown.addEventListener("change", () => {
 					plugin.settings.googleCalendarExport.targetCalendarId = dropdown.value;
 					save();
 				});
-
-				return setting;
 			});
 
 			// Sync trigger
-			group.addSetting((setting) =>
-				configureDropdownSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.syncTrigger.name"),
-					desc: translate("settings.integrations.googleCalendarExport.syncTrigger.description"),
-					options: [
-						{ value: "scheduled", label: translate("settings.integrations.googleCalendarExport.syncTrigger.options.scheduled") },
-						{ value: "due", label: translate("settings.integrations.googleCalendarExport.syncTrigger.options.due") },
-						{ value: "both", label: translate("settings.integrations.googleCalendarExport.syncTrigger.options.both") },
-					],
-					getValue: () => plugin.settings.googleCalendarExport.syncTrigger,
-					setValue: async (value: string) => {
-						plugin.settings.googleCalendarExport.syncTrigger = value as "scheduled" | "due" | "both";
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureDropdownSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.syncTrigger.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.syncTrigger.description"
+						),
+						options: [
+							{
+								value: "scheduled",
+								label: translate(
+									"settings.integrations.googleCalendarExport.syncTrigger.options.scheduled"
+								),
+							},
+							{
+								value: "due",
+								label: translate(
+									"settings.integrations.googleCalendarExport.syncTrigger.options.due"
+								),
+							},
+							{
+								value: "both",
+								label: translate(
+									"settings.integrations.googleCalendarExport.syncTrigger.options.both"
+								),
+							},
+						],
+						getValue: () => plugin.settings.googleCalendarExport.syncTrigger,
+						setValue: async (value: string) => {
+							plugin.settings.googleCalendarExport.syncTrigger = value as
+								| "scheduled"
+								| "due"
+								| "both";
+							save();
+						},
+					})
 			);
 
 			// Create as all-day
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.allDayEvents.name"),
-					desc: translate("settings.integrations.googleCalendarExport.allDayEvents.description"),
-					getValue: () => plugin.settings.googleCalendarExport.createAsAllDay,
-					setValue: async (value: boolean) => {
-						plugin.settings.googleCalendarExport.createAsAllDay = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.allDayEvents.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.allDayEvents.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.createAsAllDay,
+						setValue: async (value: boolean) => {
+							plugin.settings.googleCalendarExport.createAsAllDay = value;
+							save();
+						},
+					})
 			);
 
 			// Default duration (only relevant for timed events)
-			group.addSetting((setting) =>
-				configureNumberSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.defaultDuration.name"),
-					desc: translate("settings.integrations.googleCalendarExport.defaultDuration.description"),
-					getValue: () => plugin.settings.googleCalendarExport.defaultEventDuration,
-					setValue: async (value: number) => {
-						plugin.settings.googleCalendarExport.defaultEventDuration = value;
-						save();
-					},
-					min: 15,
-					max: 480,
-				})
+			group.addSetting(
+				(setting) =>
+					void configureNumberSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.defaultDuration.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.defaultDuration.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.defaultEventDuration,
+						setValue: async (value: number) => {
+							plugin.settings.googleCalendarExport.defaultEventDuration = value;
+							save();
+						},
+						min: 15,
+						max: 480,
+					})
 			);
 
 			// Event title template
-			group.addSetting((setting) =>
-				configureTextSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.eventTitleTemplate.name"),
-					desc: translate("settings.integrations.googleCalendarExport.eventTitleTemplate.description"),
-					placeholder: translate("settings.integrations.googleCalendarExport.eventTitleTemplate.placeholder"),
-					getValue: () => plugin.settings.googleCalendarExport.eventTitleTemplate,
-					setValue: async (value: string) => {
-						plugin.settings.googleCalendarExport.eventTitleTemplate = value || "{{title}}";
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureTextSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.eventTitleTemplate.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.eventTitleTemplate.description"
+						),
+						placeholder: translate(
+							"settings.integrations.googleCalendarExport.eventTitleTemplate.placeholder"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.eventTitleTemplate,
+						setValue: async (value: string) => {
+							plugin.settings.googleCalendarExport.eventTitleTemplate =
+								value || "{{title}}";
+							save();
+						},
+					})
 			);
 
 			// Include description
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.includeDescription.name"),
-					desc: translate("settings.integrations.googleCalendarExport.includeDescription.description"),
-					getValue: () => plugin.settings.googleCalendarExport.includeDescription,
-					setValue: async (value: boolean) => {
-						plugin.settings.googleCalendarExport.includeDescription = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.includeDescription.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.includeDescription.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.includeDescription,
+						setValue: async (value: boolean) => {
+							plugin.settings.googleCalendarExport.includeDescription = value;
+							save();
+						},
+					})
 			);
 
 			// Include Obsidian link
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.includeObsidianLink.name"),
-					desc: translate("settings.integrations.googleCalendarExport.includeObsidianLink.description"),
-					getValue: () => plugin.settings.googleCalendarExport.includeObsidianLink,
-					setValue: async (value: boolean) => {
-						plugin.settings.googleCalendarExport.includeObsidianLink = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.includeObsidianLink.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.includeObsidianLink.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.includeObsidianLink,
+						setValue: async (value: boolean) => {
+							plugin.settings.googleCalendarExport.includeObsidianLink = value;
+							save();
+						},
+					})
 			);
 
 			// Default reminder minutes
-			group.addSetting((setting) =>
-				configureNumberSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.defaultReminder.name"),
-					desc: translate("settings.integrations.googleCalendarExport.defaultReminder.description"),
-					getValue: () => plugin.settings.googleCalendarExport.defaultReminderMinutes ?? 0,
-					setValue: async (value: number) => {
-						plugin.settings.googleCalendarExport.defaultReminderMinutes = value === 0 ? null : value;
-						save();
-					},
-					min: 0,
-					max: 40320, // 4 weeks in minutes (Google Calendar API limit)
-				})
+			group.addSetting(
+				(setting) =>
+					void configureTextSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.defaultReminder.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.defaultReminder.description"
+						),
+						getValue: () =>
+							formatDefaultReminderMinutes(
+								plugin.settings.googleCalendarExport.defaultReminderMinutes
+							),
+						setValue: async (value: string) => {
+							plugin.settings.googleCalendarExport.defaultReminderMinutes =
+								parseDefaultReminderMinutes(value);
+							save();
+						},
+						placeholder: "60, 1440",
+					})
 			);
 
 			// Sync behavior toggles - section header
 			group.addSetting((setting) => {
-				setting.setName(translate("settings.integrations.googleCalendarExport.automaticSyncBehavior.header"));
+				setting.setName(
+					translate(
+						"settings.integrations.googleCalendarExport.automaticSyncBehavior.header"
+					)
+				);
 				setting.setHeading();
 			});
 
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.syncOnCreate.name"),
-					desc: translate("settings.integrations.googleCalendarExport.syncOnCreate.description"),
-					getValue: () => plugin.settings.googleCalendarExport.syncOnTaskCreate,
-					setValue: async (value: boolean) => {
-						plugin.settings.googleCalendarExport.syncOnTaskCreate = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.syncOnCreate.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.syncOnCreate.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.syncOnTaskCreate,
+						setValue: async (value: boolean) => {
+							plugin.settings.googleCalendarExport.syncOnTaskCreate = value;
+							save();
+						},
+					})
 			);
 
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.syncOnUpdate.name"),
-					desc: translate("settings.integrations.googleCalendarExport.syncOnUpdate.description"),
-					getValue: () => plugin.settings.googleCalendarExport.syncOnTaskUpdate,
-					setValue: async (value: boolean) => {
-						plugin.settings.googleCalendarExport.syncOnTaskUpdate = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.syncOnUpdate.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.syncOnUpdate.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.syncOnTaskUpdate,
+						setValue: async (value: boolean) => {
+							plugin.settings.googleCalendarExport.syncOnTaskUpdate = value;
+							save();
+						},
+					})
 			);
 
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.syncOnComplete.name"),
-					desc: translate("settings.integrations.googleCalendarExport.syncOnComplete.description"),
-					getValue: () => plugin.settings.googleCalendarExport.syncOnTaskComplete,
-					setValue: async (value: boolean) => {
-						plugin.settings.googleCalendarExport.syncOnTaskComplete = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.syncOnComplete.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.syncOnComplete.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.syncOnTaskComplete,
+						setValue: async (value: boolean) => {
+							plugin.settings.googleCalendarExport.syncOnTaskComplete = value;
+							save();
+						},
+					})
 			);
 
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.syncOnDelete.name"),
-					desc: translate("settings.integrations.googleCalendarExport.syncOnDelete.description"),
-					getValue: () => plugin.settings.googleCalendarExport.syncOnTaskDelete,
-					setValue: async (value: boolean) => {
-						plugin.settings.googleCalendarExport.syncOnTaskDelete = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.syncOnDelete.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.syncOnDelete.description"
+						),
+						getValue: () => plugin.settings.googleCalendarExport.syncOnTaskDelete,
+						setValue: async (value: boolean) => {
+							plugin.settings.googleCalendarExport.syncOnTaskDelete = value;
+							save();
+						},
+					})
 			);
 
 			// Manual sync actions - section header
 			group.addSetting((setting) => {
-				setting.setName(translate("settings.integrations.googleCalendarExport.manualSyncActions.header"));
+				setting.setName(
+					translate("settings.integrations.googleCalendarExport.manualSyncActions.header")
+				);
 				setting.setHeading();
 			});
 
-			group.addSetting((setting) =>
-				configureButtonSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.syncAllTasks.name"),
-					desc: translate("settings.integrations.googleCalendarExport.syncAllTasks.description"),
-					buttonText: translate("settings.integrations.googleCalendarExport.syncAllTasks.buttonText"),
-					onClick: async () => {
-						if (!plugin.taskCalendarSyncService?.isEnabled()) {
-							new Notice(translate("settings.integrations.googleCalendarExport.notices.notEnabledOrConfigured"));
-							return;
-						}
-						const results = await plugin.taskCalendarSyncService.syncAllTasks();
-						new Notice(translate("settings.integrations.googleCalendarExport.notices.syncResults", {
-							synced: results.synced,
-							failed: results.failed,
-							skipped: results.skipped,
-						}));
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureButtonSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.syncAllTasks.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.syncAllTasks.description"
+						),
+						buttonText: translate(
+							"settings.integrations.googleCalendarExport.syncAllTasks.buttonText"
+						),
+						onClick: async () => {
+							if (!plugin.taskCalendarSyncService?.isEnabled()) {
+								new Notice(
+									translate(
+										"settings.integrations.googleCalendarExport.notices.notEnabledOrConfigured"
+									)
+								);
+								return;
+							}
+							const results = await plugin.taskCalendarSyncService.syncAllTasks();
+							new Notice(
+								translate(
+									"settings.integrations.googleCalendarExport.notices.syncResults",
+									{
+										synced: results.synced,
+										failed: results.failed,
+										skipped: results.skipped,
+									}
+								)
+							);
+						},
+					})
 			);
 
-			group.addSetting((setting) =>
-				configureButtonSetting(setting, {
-					name: translate("settings.integrations.googleCalendarExport.unlinkAllTasks.name"),
-					desc: translate("settings.integrations.googleCalendarExport.unlinkAllTasks.description"),
-					buttonText: translate("settings.integrations.googleCalendarExport.unlinkAllTasks.buttonText"),
-					onClick: async () => {
-						if (!plugin.taskCalendarSyncService) {
-							new Notice(translate("settings.integrations.googleCalendarExport.notices.serviceNotAvailable"));
-							return;
-						}
-						const confirmed = await showConfirmationModal(plugin.app, {
-							title: translate("settings.integrations.googleCalendarExport.unlinkAllTasks.confirmTitle"),
-							message: translate("settings.integrations.googleCalendarExport.unlinkAllTasks.confirmMessage"),
-							confirmText: translate("settings.integrations.googleCalendarExport.unlinkAllTasks.confirmButtonText"),
-							isDestructive: true,
-						});
-						if (confirmed) {
-							await plugin.taskCalendarSyncService.unlinkAllTasks(false);
-						}
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureButtonSetting(setting, {
+						name: translate(
+							"settings.integrations.googleCalendarExport.unlinkAllTasks.name"
+						),
+						desc: translate(
+							"settings.integrations.googleCalendarExport.unlinkAllTasks.description"
+						),
+						buttonText: translate(
+							"settings.integrations.googleCalendarExport.unlinkAllTasks.buttonText"
+						),
+						onClick: async () => {
+							if (!plugin.taskCalendarSyncService) {
+								new Notice(
+									translate(
+										"settings.integrations.googleCalendarExport.notices.serviceNotAvailable"
+									)
+								);
+								return;
+							}
+							const confirmed = await showConfirmationModal(plugin.app, {
+								title: translate(
+									"settings.integrations.googleCalendarExport.unlinkAllTasks.confirmTitle"
+								),
+								message: translate(
+									"settings.integrations.googleCalendarExport.unlinkAllTasks.confirmMessage"
+								),
+								confirmText: translate(
+									"settings.integrations.googleCalendarExport.unlinkAllTasks.confirmButtonText"
+								),
+								isDestructive: true,
+							});
+							if (confirmed) {
+								await plugin.taskCalendarSyncService.unlinkAllTasks(false);
+							}
+						},
+					})
 			);
 		}
 	);
@@ -803,110 +1195,134 @@ export function renderIntegrationsTab(
 		},
 		(group) => {
 			// Default settings for ICS integration
-			group.addSetting((setting) =>
-				configureTextSetting(setting, {
-					name: translate("settings.integrations.calendarSubscriptions.defaultNoteTemplate.name"),
-					desc: translate(
-						"settings.integrations.calendarSubscriptions.defaultNoteTemplate.description"
-					),
-					placeholder: translate(
-						"settings.integrations.calendarSubscriptions.defaultNoteTemplate.placeholder"
-					),
-					getValue: () => plugin.settings.icsIntegration.defaultNoteTemplate,
-					setValue: async (value: string) => {
-						plugin.settings.icsIntegration.defaultNoteTemplate = value;
-						save();
-					},
-				})
-			);
-
-			group.addSetting((setting) =>
-				configureTextSetting(setting, {
-					name: translate("settings.integrations.calendarSubscriptions.defaultNoteFolder.name"),
-					desc: translate(
-						"settings.integrations.calendarSubscriptions.defaultNoteFolder.description"
-					),
-					placeholder: translate(
-						"settings.integrations.calendarSubscriptions.defaultNoteFolder.placeholder"
-					),
-					getValue: () => plugin.settings.icsIntegration.defaultNoteFolder,
-					setValue: async (value: string) => {
-						plugin.settings.icsIntegration.defaultNoteFolder = value;
-						save();
-					},
-				})
-			);
-
-			group.addSetting((setting) =>
-				configureDropdownSetting(setting, {
-					name: translate("settings.integrations.calendarSubscriptions.filenameFormat.name"),
-					desc: translate("settings.integrations.calendarSubscriptions.filenameFormat.description"),
-					options: [
-						{
-							value: "title",
-							label: translate(
-								"settings.integrations.calendarSubscriptions.filenameFormat.options.title"
-							),
-						},
-						{
-							value: "zettel",
-							label: translate(
-								"settings.integrations.calendarSubscriptions.filenameFormat.options.zettel"
-							),
-						},
-						{
-							value: "timestamp",
-							label: translate(
-								"settings.integrations.calendarSubscriptions.filenameFormat.options.timestamp"
-							),
-						},
-						{
-							value: "custom",
-							label: translate(
-								"settings.integrations.calendarSubscriptions.filenameFormat.options.custom"
-							),
-						},
-					],
-					getValue: () => plugin.settings.icsIntegration.icsNoteFilenameFormat,
-					setValue: async (value: string) => {
-						plugin.settings.icsIntegration.icsNoteFilenameFormat = value as any;
-						save();
-						// Re-render to show custom template field if needed
-						renderIntegrationsTab(container, plugin, save);
-					},
-				})
-			);
-
-			if (plugin.settings.icsIntegration.icsNoteFilenameFormat === "custom") {
-				group.addSetting((setting) =>
-					configureTextSetting(setting, {
-						name: translate("settings.integrations.calendarSubscriptions.customTemplate.name"),
+			group.addSetting(
+				(setting) =>
+					void configureTextSetting(setting, {
+						name: translate(
+							"settings.integrations.calendarSubscriptions.defaultNoteTemplate.name"
+						),
 						desc: translate(
-							"settings.integrations.calendarSubscriptions.customTemplate.description"
+							"settings.integrations.calendarSubscriptions.defaultNoteTemplate.description"
 						),
 						placeholder: translate(
-							"settings.integrations.calendarSubscriptions.customTemplate.placeholder"
+							"settings.integrations.calendarSubscriptions.defaultNoteTemplate.placeholder"
 						),
-						getValue: () => plugin.settings.icsIntegration.customICSNoteFilenameTemplate,
+						getValue: () => plugin.settings.icsIntegration.defaultNoteTemplate,
 						setValue: async (value: string) => {
-							plugin.settings.icsIntegration.customICSNoteFilenameTemplate = value;
+							plugin.settings.icsIntegration.defaultNoteTemplate = value;
 							save();
 						},
 					})
+			);
+
+			group.addSetting(
+				(setting) =>
+					void configureTextSetting(setting, {
+						name: translate(
+							"settings.integrations.calendarSubscriptions.defaultNoteFolder.name"
+						),
+						desc: translate(
+							"settings.integrations.calendarSubscriptions.defaultNoteFolder.description"
+						),
+						placeholder: translate(
+							"settings.integrations.calendarSubscriptions.defaultNoteFolder.placeholder"
+						),
+						getValue: () => plugin.settings.icsIntegration.defaultNoteFolder,
+						setValue: async (value: string) => {
+							plugin.settings.icsIntegration.defaultNoteFolder = value;
+							save();
+						},
+					})
+			);
+
+			group.addSetting(
+				(setting) =>
+					void configureDropdownSetting(setting, {
+						name: translate(
+							"settings.integrations.calendarSubscriptions.filenameFormat.name"
+						),
+						desc: translate(
+							"settings.integrations.calendarSubscriptions.filenameFormat.description"
+						),
+						options: [
+							{
+								value: "title",
+								label: translate(
+									"settings.integrations.calendarSubscriptions.filenameFormat.options.title"
+								),
+							},
+							{
+								value: "zettel",
+								label: translate(
+									"settings.integrations.calendarSubscriptions.filenameFormat.options.zettel"
+								),
+							},
+							{
+								value: "timestamp",
+								label: translate(
+									"settings.integrations.calendarSubscriptions.filenameFormat.options.timestamp"
+								),
+							},
+							{
+								value: "custom",
+								label: translate(
+									"settings.integrations.calendarSubscriptions.filenameFormat.options.custom"
+								),
+							},
+						],
+						getValue: () => plugin.settings.icsIntegration.icsNoteFilenameFormat,
+						setValue: async (value: string) => {
+							if (!isICSNoteFilenameFormat(value)) {
+								return;
+							}
+							plugin.settings.icsIntegration.icsNoteFilenameFormat = value;
+							save();
+							// Re-render to show custom template field if needed
+							renderIntegrationsTab(container, plugin, save);
+						},
+					})
+			);
+
+			if (plugin.settings.icsIntegration.icsNoteFilenameFormat === "custom") {
+				group.addSetting(
+					(setting) =>
+						void configureTextSetting(setting, {
+							name: translate(
+								"settings.integrations.calendarSubscriptions.customTemplate.name"
+							),
+							desc: translate(
+								"settings.integrations.calendarSubscriptions.customTemplate.description"
+							),
+							placeholder: translate(
+								"settings.integrations.calendarSubscriptions.customTemplate.placeholder"
+							),
+							getValue: () =>
+								plugin.settings.icsIntegration.customICSNoteFilenameTemplate,
+							setValue: async (value: string) => {
+								plugin.settings.icsIntegration.customICSNoteFilenameTemplate =
+									value;
+								save();
+							},
+						})
 				);
 			}
 
 			// Task creation settings
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.calendarSubscriptions.useICSEndAsDue.name"),
-					desc: translate("settings.integrations.calendarSubscriptions.useICSEndAsDue.description"),
-					getValue: () => plugin.settings.icsIntegration.useICSEndAsDue ?? false,
-					setValue: async (value: boolean) => {
-						plugin.settings.icsIntegration.useICSEndAsDue = value;
-						save();
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate(
+							"settings.integrations.calendarSubscriptions.useICSEndAsDue.name"
+						),
+						desc: translate(
+							"settings.integrations.calendarSubscriptions.useICSEndAsDue.description"
+						),
+						getValue: () => plugin.settings.icsIntegration.useICSEndAsDue ?? false,
+						setValue: async (value: boolean) => {
+							plugin.settings.icsIntegration.useICSEndAsDue = value;
+							save();
+						},
+					})
 			);
 		}
 	);
@@ -919,64 +1335,102 @@ export function renderIntegrationsTab(
 		},
 		(group) => {
 			// Add subscription button
-			group.addSetting((setting) =>
-				configureButtonSetting(setting, {
-					name: translate("settings.integrations.subscriptionsList.addSubscription.name"),
-					desc: translate("settings.integrations.subscriptionsList.addSubscription.description"),
-					buttonText: translate("settings.integrations.subscriptionsList.addSubscription.buttonText"),
-					onClick: async () => {
-						// Create a new subscription with temporary values
-						const newSubscription = {
-							name: translate("settings.integrations.subscriptionsList.newCalendarName"),
-							url: "",
-							color: "#6366f1",
-							enabled: false, // Start disabled until user fills in details
-							type: "remote" as const,
-							refreshInterval: 60,
-						};
+			group.addSetting(
+				(setting) =>
+					void configureButtonSetting(setting, {
+						name: translate(
+							"settings.integrations.subscriptionsList.addSubscription.name"
+						),
+						desc: translate(
+							"settings.integrations.subscriptionsList.addSubscription.description"
+						),
+						buttonText: translate(
+							"settings.integrations.subscriptionsList.addSubscription.buttonText"
+						),
+						onClick: async () => {
+							// Create a new subscription with temporary values
+							const newSubscription = {
+								name: translate(
+									"settings.integrations.subscriptionsList.newCalendarName"
+								),
+								url: "",
+								color: "#6366f1",
+								enabled: false, // Start disabled until user fills in details
+								type: "remote" as const,
+								refreshInterval: 60,
+							};
 
-						if (!plugin.icsSubscriptionService) {
-							new Notice(
-								translate("settings.integrations.subscriptionsList.notices.serviceUnavailable")
-							);
-							return;
-						}
+							if (!plugin.icsSubscriptionService) {
+								new Notice(
+									translate(
+										"settings.integrations.subscriptionsList.notices.serviceUnavailable"
+									)
+								);
+								return;
+							}
 
-						try {
-							await plugin.icsSubscriptionService.addSubscription(newSubscription);
-							new Notice(translate("settings.integrations.subscriptionsList.notices.addSuccess"));
-							// Re-render to show the new subscription card
-							renderICSSubscriptionsList(icsContainer, plugin, save);
-						} catch (error) {
-							console.error("Error adding subscription:", error);
-							new Notice(translate("settings.integrations.subscriptionsList.notices.addFailure"));
-						}
-					},
-				})
+							try {
+								await plugin.icsSubscriptionService.addSubscription(
+									newSubscription
+								);
+								new Notice(
+									translate(
+										"settings.integrations.subscriptionsList.notices.addSuccess"
+									)
+								);
+								// Re-render to show the new subscription card
+								renderICSSubscriptionsList(icsContainer, plugin, save);
+							} catch (error) {
+								tasknotesLogger.error("Error adding subscription:", {
+									category: "provider",
+									operation: "adding-subscription",
+									error: error,
+								});
+								new Notice(
+									translate(
+										"settings.integrations.subscriptionsList.notices.addFailure"
+									)
+								);
+							}
+						},
+					})
 			);
 
 			// Refresh all subscriptions button
-			group.addSetting((setting) =>
-				configureButtonSetting(setting, {
-					name: translate("settings.integrations.subscriptionsList.refreshAll.name"),
-					desc: translate("settings.integrations.subscriptionsList.refreshAll.description"),
-					buttonText: translate("settings.integrations.subscriptionsList.refreshAll.buttonText"),
-					onClick: async () => {
-						if (plugin.icsSubscriptionService) {
-							try {
-								await plugin.icsSubscriptionService.refreshAllSubscriptions();
-								new Notice(
-									translate("settings.integrations.subscriptionsList.notices.refreshSuccess")
-								);
-							} catch (error) {
-								console.error("Error refreshing subscriptions:", error);
-								new Notice(
-									translate("settings.integrations.subscriptionsList.notices.refreshFailure")
-								);
+			group.addSetting(
+				(setting) =>
+					void configureButtonSetting(setting, {
+						name: translate("settings.integrations.subscriptionsList.refreshAll.name"),
+						desc: translate(
+							"settings.integrations.subscriptionsList.refreshAll.description"
+						),
+						buttonText: translate(
+							"settings.integrations.subscriptionsList.refreshAll.buttonText"
+						),
+						onClick: async () => {
+							if (plugin.icsSubscriptionService) {
+								try {
+									await plugin.icsSubscriptionService.refreshAllSubscriptions();
+									new Notice(
+										translate(
+											"settings.integrations.subscriptionsList.notices.refreshSuccess"
+										)
+									);
+								} catch (error) {
+									tasknotesLogger.error("Error refreshing subscriptions:", {
+										category: "provider",
+										operation: "refreshing-subscriptions",
+										error: error,
+									});
+									new Notice(
+										translate(
+											"settings.integrations.subscriptionsList.notices.refreshFailure"
+										)
+									);
+								}
 							}
-						}
-					},
-				})
+						},
+					})
 			);
 		}
 	);
@@ -992,96 +1446,204 @@ export function renderIntegrationsTab(
 			description: translate("settings.integrations.autoExport.description"),
 		},
 		(group) => {
-			group.addSetting((setting) =>
-				configureToggleSetting(setting, {
-					name: translate("settings.integrations.autoExport.enable.name"),
-					desc: translate("settings.integrations.autoExport.enable.description"),
-					getValue: () => plugin.settings.icsIntegration.enableAutoExport,
-					setValue: async (value: boolean) => {
-						plugin.settings.icsIntegration.enableAutoExport = value;
-						save();
-						new Notice(translate("settings.integrations.autoExport.notices.reloadRequired"));
-						// Re-render to show/hide export settings
-						renderIntegrationsTab(container, plugin, save);
-					},
-				})
+			group.addSetting(
+				(setting) =>
+					void configureToggleSetting(setting, {
+						name: translate("settings.integrations.autoExport.enable.name"),
+						desc: translate("settings.integrations.autoExport.enable.description"),
+						getValue: () => plugin.settings.icsIntegration.enableAutoExport,
+						setValue: async (value: boolean) => {
+							plugin.settings.icsIntegration.enableAutoExport = value;
+							save();
+							new Notice(
+								translate("settings.integrations.autoExport.notices.reloadRequired")
+							);
+							// Re-render to show/hide export settings
+							renderIntegrationsTab(container, plugin, save);
+						},
+					})
 			);
 
 			if (plugin.settings.icsIntegration.enableAutoExport) {
-				group.addSetting((setting) =>
-					configureTextSetting(setting, {
-						name: translate("settings.integrations.autoExport.filePath.name"),
-						desc: translate("settings.integrations.autoExport.filePath.description"),
-						placeholder: translate("settings.integrations.autoExport.filePath.placeholder"),
-						getValue: () => plugin.settings.icsIntegration.autoExportPath,
-						setValue: async (value: string) => {
-							plugin.settings.icsIntegration.autoExportPath = value || "tasknotes-calendar.ics";
-							save();
-						},
-					})
+				group.addSetting(
+					(setting) =>
+						void configureTextSetting(setting, {
+							name: translate("settings.integrations.autoExport.filePath.name"),
+							desc: translate(
+								"settings.integrations.autoExport.filePath.description"
+							),
+							placeholder: translate(
+								"settings.integrations.autoExport.filePath.placeholder"
+							),
+							getValue: () => plugin.settings.icsIntegration.autoExportPath,
+							setValue: async (value: string) => {
+								plugin.settings.icsIntegration.autoExportPath =
+									value || "tasknotes-calendar.ics";
+								save();
+							},
+						})
 				);
 
-				group.addSetting((setting) =>
-					configureNumberSetting(setting, {
-						name: translate("settings.integrations.autoExport.interval.name"),
-						desc: translate("settings.integrations.autoExport.interval.description"),
-						placeholder: translate("settings.integrations.autoExport.interval.placeholder"),
-						min: 5,
-						max: 1440, // 24 hours max
-						getValue: () => plugin.settings.icsIntegration.autoExportInterval,
-						setValue: async (value: number) => {
-							plugin.settings.icsIntegration.autoExportInterval = Math.max(5, value || 60);
-							save();
-							// Restart the auto export service with new interval
-							if (plugin.autoExportService) {
-								plugin.autoExportService.updateInterval(
-									plugin.settings.icsIntegration.autoExportInterval
+				group.addSetting(
+					(setting) =>
+						void configureNumberSetting(setting, {
+							name: translate("settings.integrations.autoExport.interval.name"),
+							desc: translate(
+								"settings.integrations.autoExport.interval.description"
+							),
+							placeholder: translate(
+								"settings.integrations.autoExport.interval.placeholder"
+							),
+							min: 5,
+							max: 1440, // 24 hours max
+							getValue: () => plugin.settings.icsIntegration.autoExportInterval,
+							setValue: async (value: number) => {
+								plugin.settings.icsIntegration.autoExportInterval = Math.max(
+									5,
+									value || 60
 								);
-							}
-						},
-					})
+								save();
+								// Restart the auto export service with new interval
+								if (plugin.autoExportService) {
+									plugin.autoExportService.updateInterval(
+										plugin.settings.icsIntegration.autoExportInterval
+									);
+								}
+							},
+						})
 				);
 
-				group.addSetting((setting) =>
-					configureToggleSetting(setting, {
-						name: translate("settings.integrations.autoExport.useDuration.name"),
-						desc: translate("settings.integrations.autoExport.useDuration.description"),
-						getValue: () => plugin.settings.icsIntegration.useDurationForExport ?? false,
-						setValue: async (value: boolean) => {
-							plugin.settings.icsIntegration.useDurationForExport = value;
-							save();
-						},
-					})
+				group.addSetting(
+					(setting) =>
+						void configureToggleSetting(setting, {
+							name: translate("settings.integrations.autoExport.useDuration.name"),
+							desc: translate(
+								"settings.integrations.autoExport.useDuration.description"
+							),
+							getValue: () =>
+								plugin.settings.icsIntegration.useDurationForExport ?? false,
+							setValue: async (value: boolean) => {
+								plugin.settings.icsIntegration.useDurationForExport = value;
+								save();
+							},
+						})
+				);
+
+				group.addSetting(
+					(setting) =>
+						void configureToggleSetting(setting, {
+							name: translate(
+								"settings.integrations.autoExport.excludeCompleted.name"
+							),
+							desc: translate(
+								"settings.integrations.autoExport.excludeCompleted.description"
+							),
+							getValue: () =>
+								plugin.settings.icsIntegration.excludeCompletedFromExport ?? false,
+							setValue: async (value: boolean) => {
+								plugin.settings.icsIntegration.excludeCompletedFromExport = value;
+								save();
+							},
+						})
+				);
+
+				group.addSetting(
+					(setting) =>
+						void configureToggleSetting(setting, {
+							name: translate(
+								"settings.integrations.autoExport.excludeArchived.name"
+							),
+							desc: translate(
+								"settings.integrations.autoExport.excludeArchived.description"
+							),
+							getValue: () =>
+								plugin.settings.icsIntegration.excludeArchivedFromExport ?? false,
+							setValue: async (value: boolean) => {
+								plugin.settings.icsIntegration.excludeArchivedFromExport = value;
+								save();
+							},
+						})
+				);
+
+				group.addSetting(
+					(setting) =>
+						void configureToggleSetting(setting, {
+							name: translate("settings.integrations.autoExport.requireDueDate.name"),
+							desc: translate(
+								"settings.integrations.autoExport.requireDueDate.description"
+							),
+							getValue: () =>
+								plugin.settings.icsIntegration.requireDueDateForExport ?? false,
+							setValue: async (value: boolean) => {
+								plugin.settings.icsIntegration.requireDueDateForExport = value;
+								save();
+							},
+						})
+				);
+
+				group.addSetting(
+					(setting) =>
+						void configureToggleSetting(setting, {
+							name: translate(
+								"settings.integrations.autoExport.requireScheduledDate.name"
+							),
+							desc: translate(
+								"settings.integrations.autoExport.requireScheduledDate.description"
+							),
+							getValue: () =>
+								plugin.settings.icsIntegration.requireScheduledDateForExport ??
+								false,
+							setValue: async (value: boolean) => {
+								plugin.settings.icsIntegration.requireScheduledDateForExport =
+									value;
+								save();
+							},
+						})
 				);
 
 				// Manual export trigger button
-				group.addSetting((setting) =>
-					configureButtonSetting(setting, {
-						name: translate("settings.integrations.autoExport.exportNow.name"),
-						desc: translate("settings.integrations.autoExport.exportNow.description"),
-						buttonText: translate("settings.integrations.autoExport.exportNow.buttonText"),
-						onClick: async () => {
-							if (plugin.autoExportService) {
-								try {
-									await plugin.autoExportService.exportNow();
+				group.addSetting(
+					(setting) =>
+						void configureButtonSetting(setting, {
+							name: translate("settings.integrations.autoExport.exportNow.name"),
+							desc: translate(
+								"settings.integrations.autoExport.exportNow.description"
+							),
+							buttonText: translate(
+								"settings.integrations.autoExport.exportNow.buttonText"
+							),
+							onClick: async () => {
+								if (plugin.autoExportService) {
+									try {
+										await plugin.autoExportService.exportNow();
+										new Notice(
+											translate(
+												"settings.integrations.autoExport.notices.exportSuccess"
+											)
+										);
+										// Re-render to update status
+										renderIntegrationsTab(container, plugin, save);
+									} catch (error) {
+										tasknotesLogger.error("Manual export failed:", {
+											category: "provider",
+											operation: "manual-export",
+											error: error,
+										});
+										new Notice(
+											translate(
+												"settings.integrations.autoExport.notices.exportFailure"
+											)
+										);
+									}
+								} else {
 									new Notice(
-										translate("settings.integrations.autoExport.notices.exportSuccess")
-									);
-									// Re-render to update status
-									renderIntegrationsTab(container, plugin, save);
-								} catch (error) {
-									console.error("Manual export failed:", error);
-									new Notice(
-										translate("settings.integrations.autoExport.notices.exportFailure")
+										translate(
+											"settings.integrations.autoExport.notices.serviceUnavailable"
+										)
 									);
 								}
-							} else {
-								new Notice(
-									translate("settings.integrations.autoExport.notices.serviceUnavailable")
-								);
-							}
-						},
-					})
+							},
+						})
 				);
 
 				// Export status display
@@ -1094,15 +1656,21 @@ export function renderIntegrationsTab(
 						const nextExport = plugin.autoExportService.getNextExportTime();
 
 						const lastExportText = lastExport
-							? translate("settings.integrations.autoExport.status.lastExport", { time: lastExport.toLocaleString() })
+							? translate("settings.integrations.autoExport.status.lastExport", {
+									time: lastExport.toLocaleString(),
+								})
 							: translate("settings.integrations.autoExport.status.noExports");
 						const nextExportText = nextExport
-							? translate("settings.integrations.autoExport.status.nextExport", { time: nextExport.toLocaleString() })
+							? translate("settings.integrations.autoExport.status.nextExport", {
+									time: nextExport.toLocaleString(),
+								})
 							: translate("settings.integrations.autoExport.status.notScheduled");
 
 						descEl.textContent = lastExportText + "\n" + nextExportText;
 					} else {
-						descEl.textContent = translate("settings.integrations.autoExport.status.serviceNotInitialized");
+						descEl.textContent = translate(
+							"settings.integrations.autoExport.status.serviceNotInitialized"
+						);
 						descEl.addClass("tasknotes-auto-export-status__error");
 					}
 				});
@@ -1119,59 +1687,71 @@ export function renderIntegrationsTab(
 				description: translate("settings.integrations.httpApi.description"),
 			},
 			(group) => {
-				group.addSetting((setting) =>
-					configureToggleSetting(setting, {
-						name: translate("settings.integrations.httpApi.enable.name"),
-						desc: translate("settings.integrations.httpApi.enable.description"),
-						getValue: () => plugin.settings.enableAPI,
-						setValue: async (value: boolean) => {
-							plugin.settings.enableAPI = value;
-							save();
-							// Re-render to show API settings
-							renderIntegrationsTab(container, plugin, save);
-						},
-					})
+				group.addSetting(
+					(setting) =>
+						void configureToggleSetting(setting, {
+							name: translate("settings.integrations.httpApi.enable.name"),
+							desc: translate("settings.integrations.httpApi.enable.description"),
+							getValue: () => plugin.settings.enableAPI,
+							setValue: async (value: boolean) => {
+								plugin.settings.enableAPI = value;
+								save();
+								// Re-render to show API settings
+								renderIntegrationsTab(container, plugin, save);
+							},
+						})
 				);
 
 				if (plugin.settings.enableAPI) {
-					group.addSetting((setting) =>
-						configureNumberSetting(setting, {
-							name: translate("settings.integrations.httpApi.port.name"),
-							desc: translate("settings.integrations.httpApi.port.description"),
-							placeholder: translate("settings.integrations.httpApi.port.placeholder"),
-							min: 1024,
-							max: 65535,
-							getValue: () => plugin.settings.apiPort,
-							setValue: async (value: number) => {
-								plugin.settings.apiPort = value;
-								save();
-							},
-						})
+					group.addSetting(
+						(setting) =>
+							void configureNumberSetting(setting, {
+								name: translate("settings.integrations.httpApi.port.name"),
+								desc: translate("settings.integrations.httpApi.port.description"),
+								placeholder: translate(
+									"settings.integrations.httpApi.port.placeholder"
+								),
+								min: 1024,
+								max: 65535,
+								getValue: () => plugin.settings.apiPort,
+								setValue: async (value: number) => {
+									plugin.settings.apiPort = value;
+									save();
+								},
+							})
 					);
 
-					group.addSetting((setting) =>
-						configureTextSetting(setting, {
-							name: translate("settings.integrations.httpApi.authToken.name"),
-							desc: translate("settings.integrations.httpApi.authToken.description"),
-							placeholder: translate("settings.integrations.httpApi.authToken.placeholder"),
-							getValue: () => plugin.settings.apiAuthToken,
-							setValue: async (value: string) => {
-								plugin.settings.apiAuthToken = value;
-								save();
-							},
-						})
+					group.addSetting(
+						(setting) =>
+							void configureTextSetting(setting, {
+								name: translate("settings.integrations.httpApi.authToken.name"),
+								desc: translate(
+									"settings.integrations.httpApi.authToken.description"
+								),
+								placeholder: translate(
+									"settings.integrations.httpApi.authToken.placeholder"
+								),
+								getValue: () => plugin.settings.apiAuthToken,
+								setValue: async (value: string) => {
+									plugin.settings.apiAuthToken = value;
+									save();
+								},
+							})
 					);
 
-					group.addSetting((setting) =>
-						configureToggleSetting(setting, {
-							name: translate("settings.integrations.httpApi.mcp.enable.name"),
-							desc: translate("settings.integrations.httpApi.mcp.enable.description"),
-							getValue: () => plugin.settings.enableMCP,
-							setValue: async (value: boolean) => {
-								plugin.settings.enableMCP = value;
-								save();
-							},
-						})
+					group.addSetting(
+						(setting) =>
+							void configureToggleSetting(setting, {
+								name: translate("settings.integrations.httpApi.mcp.enable.name"),
+								desc: translate(
+									"settings.integrations.httpApi.mcp.enable.description"
+								),
+								getValue: () => plugin.settings.enableMCP,
+								setValue: async (value: boolean) => {
+									plugin.settings.enableMCP = value;
+									save();
+								},
+							})
 					);
 				}
 			}
@@ -1198,7 +1778,18 @@ export function renderIntegrationsTab(
 			const apiEndpointsContent = apiInfoContainer.createDiv(
 				"tasknotes-settings__collapsible-content"
 			);
-			apiEndpointsContent.style.display = "none"; // Start collapsed
+			apiEndpointsContent.classList.remove(
+				"tn-static-display-block-2a1b75c9",
+				"tn-static-display-flex-4d51fc62",
+				"tn-static-display-flex-75816cae",
+				"tn-static-display-flex-8bb39979",
+				"tn-static-display-inline-block-60e32dcb",
+				"tn-static-display-inline-cccfa456",
+				"tn-static-display-inline-flex-f984c520",
+				"tn-static-min-height-800px-997b4c8c"
+			);
+			apiEndpointsContent.classList.add("tn-static-display-none-6b99de8b");
+			// Start collapsed
 
 			// Toggle functionality
 			apiHeader.addEventListener("click", () => {
@@ -1210,7 +1801,9 @@ export function renderIntegrationsTab(
 			});
 
 			// Fetch live API documentation
-			loadAPIEndpoints(apiEndpointsContent, plugin.settings.apiPort);
+			void loadAPIEndpoints(apiEndpointsContent, plugin.settings.apiPort, {
+				apiAuthToken: plugin.settings.apiAuthToken,
+			});
 		}
 
 		// Webhooks Section
@@ -1218,56 +1811,68 @@ export function renderIntegrationsTab(
 			container,
 			{
 				heading: translate("settings.integrations.webhooks.header"),
-				description: translate("settings.integrations.webhooks.description.overview") + " " + translate("settings.integrations.webhooks.description.usage"),
+				description:
+					translate("settings.integrations.webhooks.description.overview") +
+					" " +
+					translate("settings.integrations.webhooks.description.usage"),
 			},
 			(group) => {
 				// Add webhook button
-				group.addSetting((setting) =>
-					configureButtonSetting(setting, {
-						name: translate("settings.integrations.webhooks.addWebhook.name"),
-						desc: translate("settings.integrations.webhooks.addWebhook.description"),
-						buttonText: translate("settings.integrations.webhooks.addWebhook.buttonText"),
-						onClick: async () => {
-							const modal = new WebhookModal(
-								plugin.app,
-								async (webhookConfig: Partial<WebhookConfig>) => {
-									// Generate ID and secret
-									const webhook: WebhookConfig = {
-										id: `wh_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
-										url: webhookConfig.url || "",
-										events: webhookConfig.events || [],
-										secret: generateWebhookSecret(),
-										active: true,
-										createdAt: new Date().toISOString(),
-										failureCount: 0,
-										successCount: 0,
-										transformFile: webhookConfig.transformFile,
-										corsHeaders: webhookConfig.corsHeaders,
-									};
+				group.addSetting(
+					(setting) =>
+						void configureButtonSetting(setting, {
+							name: translate("settings.integrations.webhooks.addWebhook.name"),
+							desc: translate(
+								"settings.integrations.webhooks.addWebhook.description"
+							),
+							buttonText: translate(
+								"settings.integrations.webhooks.addWebhook.buttonText"
+							),
+							onClick: async () => {
+								const modal = new WebhookModal(
+									plugin.app,
+									(webhookConfig: Partial<WebhookConfig>) => {
+										// Generate ID and secret
+										const webhook: WebhookConfig = {
+											id: `wh_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+											url: webhookConfig.url || "",
+											events: webhookConfig.events || [],
+											secret: generateWebhookSecret(),
+											active: true,
+											createdAt: new Date().toISOString(),
+											failureCount: 0,
+											successCount: 0,
+											transformFile: webhookConfig.transformFile,
+											corsHeaders: webhookConfig.corsHeaders,
+										};
 
-									if (!plugin.settings.webhooks) {
-										plugin.settings.webhooks = [];
+										if (!plugin.settings.webhooks) {
+											plugin.settings.webhooks = [];
+										}
+
+										plugin.settings.webhooks.push(webhook);
+										save();
+
+										// Re-render webhook list to show the new webhook
+										renderWebhookList(
+											container.querySelector(".tasknotes-webhooks-container")
+												?.parentElement || container,
+											plugin,
+											save
+										);
+
+										// Show success message with secret
+										new SecretNoticeModal(plugin.app, webhook.secret).open();
+										new Notice(
+											translate(
+												"settings.integrations.webhooks.notices.created"
+											)
+										);
 									}
-
-									plugin.settings.webhooks.push(webhook);
-									save();
-
-									// Re-render webhook list to show the new webhook
-									renderWebhookList(
-										container.querySelector(".tasknotes-webhooks-container")
-											?.parentElement || container,
-										plugin,
-										save
-									);
-
-									// Show success message with secret
-									new SecretNoticeModal(plugin.app, webhook.secret).open();
-									new Notice(translate("settings.integrations.webhooks.notices.created"));
-								}
-							);
-							modal.open();
-						},
-					})
+								);
+								modal.open();
+							},
+						})
 				);
 			}
 		);
@@ -1275,7 +1880,6 @@ export function renderIntegrationsTab(
 		// Webhook cards (rendered after the heading/button group)
 		renderWebhookList(container, plugin, save);
 	}
-
 }
 
 function renderICSSubscriptionsList(
@@ -1318,18 +1922,18 @@ function renderICSSubscriptionsList(
 		const nameInput = createCardInput("text", "Calendar name", subscription.name);
 
 		// Create type dropdown
-		const typeSelect = document.createElement("select");
+		const typeSelect = activeDocument.createElement("select");
 		typeSelect.className = "tasknotes-settings__card-input";
 
-		const remoteOption = document.createElement("option");
+		const remoteOption = activeDocument.createElement("option");
 		remoteOption.value = "remote";
 		remoteOption.textContent = "Remote URL";
 		remoteOption.selected = subscription.type === "remote";
 		typeSelect.appendChild(remoteOption);
 
-		const localOption = document.createElement("option");
+		const localOption = activeDocument.createElement("option");
 		localOption.value = "local";
-		localOption.textContent = "Local File";
+		localOption.textContent = "Local file";
 		localOption.selected = subscription.type === "local";
 		typeSelect.appendChild(localOption);
 
@@ -1347,17 +1951,23 @@ function renderICSSubscriptionsList(
 			sourceInput = fileInput;
 		}
 
-		const colorInput = createCardInput("color", "", subscription.color);
+		const colorInput = createThemeColorInput(subscription.color);
 		const refreshInput = createCardNumberInput(5, 1440, 5, subscription.refreshInterval || 60);
 
 		// Update handlers
 		const updateSubscription = async (updates: Partial<typeof subscription>) => {
 			try {
-				await plugin.icsSubscriptionService!.updateSubscription(subscription.id, updates);
+				const subscriptionService = plugin.icsSubscriptionService;
+				if (!subscriptionService) return;
+				await subscriptionService.updateSubscription(subscription.id, updates);
 				save();
 				renderICSSubscriptionsList(container, plugin, save);
 			} catch (error) {
-				console.error("Error updating subscription:", error);
+				tasknotesLogger.error("Error updating subscription:", {
+					category: "provider",
+					operation: "updating-subscription",
+					error: error,
+				});
 				new Notice(
 					translate("settings.integrations.subscriptionsList.notices.updateFailure")
 				);
@@ -1367,97 +1977,101 @@ function renderICSSubscriptionsList(
 		};
 
 		// Update handlers (enabledToggle handler is now in createCardToggle callback)
-		nameInput.addEventListener("blur", () =>
-			updateSubscription({ name: nameInput.value.trim() })
-		);
-		colorInput.addEventListener("change", () =>
-			updateSubscription({ color: colorInput.value })
-		);
+		nameInput.addEventListener("blur", () => {
+			void updateSubscription({ name: nameInput.value.trim() });
+		});
+		colorInput.addEventListener("change", () => {
+			void updateSubscription({
+				color: readThemeColorInput(colorInput, subscription.color || "#3788d8"),
+			});
+		});
 		refreshInput.addEventListener("blur", () => {
 			const minutes = parseInt(refreshInput.value) || 60;
-			updateSubscription({ refreshInterval: minutes });
+			void updateSubscription({ refreshInterval: minutes });
 		});
 
 		// Type change handler - re-render the subscription list to update input type
-		typeSelect.addEventListener("change", async () => {
-			const newType = typeSelect.value as "remote" | "local";
+		typeSelect.addEventListener("change", () => {
+			runAsyncSettingCallback(async () => {
+				const newType = typeSelect.value as "remote" | "local";
 
-			// Update the subscription object
-			subscription.type = newType;
-			if (newType === "remote") {
-				subscription.url = subscription.filePath || ""; // Transfer old local path to url if exists
-				subscription.filePath = undefined;
-			} else {
-				subscription.filePath = subscription.url || ""; // Transfer old url to local path if exists
-				subscription.url = undefined;
-			}
-			save();
+				// Update the subscription object
+				subscription.type = newType;
+				if (newType === "remote") {
+					subscription.url = subscription.filePath || ""; // Transfer old local path to url if exists
+					subscription.filePath = undefined;
+				} else {
+					subscription.filePath = subscription.url || ""; // Transfer old url to local path if exists
+					subscription.url = undefined;
+				}
+				save();
 
-			// Dynamically replace the source input element
-			const card = typeSelect.closest(".tasknotes-settings__card");
-			if (card) {
-				const sourceInputContainer = card.querySelector(
-					".tasknotes-settings__card-config-row:nth-child(4)"
-				); // Assuming it's the 4th row
-				if (sourceInputContainer) {
-					const oldSourceInput = sourceInputContainer.querySelector("input");
-					if (oldSourceInput) {
-						oldSourceInput.remove();
-					}
-
-					let newSourceInput: HTMLElement;
-					if (newType === "remote") {
-						newSourceInput = createCardUrlInput("ICS/iCal URL", subscription.url);
-					} else {
-						const fileInput = createCardInput(
-							"text",
-							"Local file path (e.g., Calendar.ics)",
-							subscription.filePath || ""
-						);
-						fileInput.setAttribute("placeholder", "Calendar.ics");
-						newSourceInput = fileInput;
-					}
-
-					// Re-add event listener for the new input
-					newSourceInput.addEventListener("blur", () => {
-						const value = (newSourceInput as HTMLInputElement).value.trim();
-						if (subscription.type === "remote") {
-							// Normalize webcal:// and webcals:// URLs to http:// and https://
-							const normalizedUrl = normalizeCalendarUrl(value);
-							updateSubscription({ url: normalizedUrl });
-						} else {
-							updateSubscription({ filePath: value });
+				// Dynamically replace the source input element
+				const card = typeSelect.closest(".tasknotes-settings__card");
+				if (card) {
+					const sourceInputContainer = card.querySelector(
+						".tasknotes-settings__card-config-row:nth-child(4)"
+					); // Assuming it's the 4th row
+					if (sourceInputContainer) {
+						const oldSourceInput = sourceInputContainer.querySelector("input");
+						if (oldSourceInput) {
+							oldSourceInput.remove();
 						}
-					});
 
-					sourceInputContainer.appendChild(newSourceInput);
+						let newSourceInput: HTMLElement;
+						if (newType === "remote") {
+							newSourceInput = createCardUrlInput("ICS/iCal URL", subscription.url);
+						} else {
+							const fileInput = createCardInput(
+								"text",
+								"Local file path (e.g., Calendar.ics)",
+								subscription.filePath || ""
+							);
+							fileInput.setAttribute("placeholder", "Calendar.ics");
+							newSourceInput = fileInput;
+						}
 
-					// Update the label for the source input
-					const labelElement = sourceInputContainer.querySelector(
-						".tasknotes-settings__card-config-label"
-					);
-					if (labelElement) {
-						labelElement.textContent = newType === "remote" ? "URL:" : "File Path:";
-					}
+						// Re-add event listener for the new input
+						newSourceInput.addEventListener("blur", () => {
+							const value = (newSourceInput as HTMLInputElement).value.trim();
+							if (subscription.type === "remote") {
+								// Normalize webcal:// and webcals:// URLs to http:// and https://
+								const normalizedUrl = normalizeCalendarUrl(value);
+								void updateSubscription({ url: normalizedUrl });
+							} else {
+								void updateSubscription({ filePath: value });
+							}
+						});
 
-					// Update the secondary text in the header
-					const secondaryText = card.querySelector(
-						".tasknotes-settings__card-secondary-text"
-					);
-					if (secondaryText) {
-						secondaryText.textContent =
-							newType === "remote" ? "Remote Calendar" : "Local File";
-					}
+						sourceInputContainer.appendChild(newSourceInput);
 
-					// Update the type badge
-					const typeBadge = card.querySelector(
-						".tasknotes-settings__card-meta .info-badge"
-					); // Assuming info-badge is the class for type badge
-					if (typeBadge) {
-						typeBadge.textContent = newType === "remote" ? "Remote" : "Local File";
+						// Update the label for the source input
+						const labelElement = sourceInputContainer.querySelector(
+							".tasknotes-settings__card-config-label"
+						);
+						if (labelElement) {
+							labelElement.textContent = newType === "remote" ? "URL:" : "File Path:";
+						}
+
+						// Update the secondary text in the header
+						const secondaryText = card.querySelector(
+							".tasknotes-settings__card-secondary-text"
+						);
+						if (secondaryText) {
+							secondaryText.textContent =
+								newType === "remote" ? "Remote Calendar" : "Local File";
+						}
+
+						// Update the type badge
+						const typeBadge = card.querySelector(
+							".tasknotes-settings__card-meta .info-badge"
+						); // Assuming info-badge is the class for type badge
+						if (typeBadge) {
+							typeBadge.textContent = newType === "remote" ? "Remote" : "Local File";
+						}
 					}
 				}
-			}
+			});
 		});
 
 		// Source input handler (URL or file path)
@@ -1466,9 +2080,9 @@ function renderICSSubscriptionsList(
 			if (subscription.type === "remote") {
 				// Normalize webcal:// and webcals:// URLs to http:// and https://
 				const normalizedUrl = normalizeCalendarUrl(value);
-				updateSubscription({ url: normalizedUrl });
+				void updateSubscription({ url: normalizedUrl });
 			} else {
-				updateSubscription({ filePath: value });
+				void updateSubscription({ filePath: value });
 			}
 		});
 
@@ -1542,9 +2156,9 @@ function renderICSSubscriptionsList(
 
 						if (confirmed) {
 							try {
-								await plugin.icsSubscriptionService!.removeSubscription(
-									subscription.id
-								);
+								const subscriptionService = plugin.icsSubscriptionService;
+								if (!subscriptionService) return;
+								await subscriptionService.removeSubscription(subscription.id);
 								new Notice(
 									translate(
 										"settings.integrations.subscriptionsList.notices.deleteSuccess",
@@ -1554,7 +2168,11 @@ function renderICSSubscriptionsList(
 								save();
 								renderICSSubscriptionsList(container, plugin, save);
 							} catch (error) {
-								console.error("Error deleting subscription:", error);
+								tasknotesLogger.error("Error deleting subscription:", {
+									category: "provider",
+									operation: "deleting-subscription",
+									error: error,
+								});
 								new Notice(
 									translate(
 										"settings.integrations.subscriptionsList.notices.deleteFailure"
@@ -1586,9 +2204,9 @@ function renderICSSubscriptionsList(
 							}
 
 							try {
-								await plugin.icsSubscriptionService!.refreshSubscription(
-									subscription.id
-								);
+								const subscriptionService = plugin.icsSubscriptionService;
+								if (!subscriptionService) return;
+								await subscriptionService.refreshSubscription(subscription.id);
 								new Notice(
 									translate(
 										"settings.integrations.subscriptionsList.notices.refreshSuccess",
@@ -1598,7 +2216,11 @@ function renderICSSubscriptionsList(
 								// Re-render to show updated sync time
 								renderICSSubscriptionsList(container, plugin, save);
 							} catch (error) {
-								console.error("Error refreshing subscription:", error);
+								tasknotesLogger.error("Error refreshing subscription:", {
+									category: "provider",
+									operation: "refreshing-subscription",
+									error: error,
+								});
 								new Notice(
 									translate(
 										"settings.integrations.subscriptionsList.notices.refreshFailure"
@@ -1707,11 +2329,11 @@ function renderWebhookList(
 			: "Creation date unknown";
 
 		// Create events display as a formatted string
-		const eventsDisplay = document.createElement("div");
+		const eventsDisplay = activeDocument.createElement("div");
 		eventsDisplay.className = "tasknotes-webhook-events";
 
 		if (webhook.events.length === 0) {
-			const noEventsSpan = document.createElement("span");
+			const noEventsSpan = activeDocument.createElement("span");
 			noEventsSpan.className = "tasknotes-webhook-events--empty";
 			noEventsSpan.textContent = translate(
 				"settings.integrations.webhooks.eventsDisplay.noEvents"
@@ -1724,7 +2346,7 @@ function renderWebhookList(
 		}
 
 		// Create transform file display if exists
-		const transformDisplay = document.createElement("span");
+		const transformDisplay = activeDocument.createElement("span");
 		if (webhook.transformFile) {
 			transformDisplay.className = "tasknotes-transform-file";
 			transformDisplay.textContent = webhook.transformFile;
@@ -1807,7 +2429,7 @@ function renderWebhookList(
 							const modal = new WebhookEditModal(
 								plugin.app,
 								webhook,
-								async (updatedConfig: Partial<WebhookConfig>) => {
+								(updatedConfig: Partial<WebhookConfig>) => {
 									Object.assign(webhook, updatedConfig);
 									save();
 									renderWebhookList(container, plugin, save);
@@ -1884,15 +2506,15 @@ class SecretNoticeModal extends Modal {
  * Modal for editing existing webhooks
  */
 class WebhookEditModal extends Modal {
-	private selectedEvents: string[];
+	private selectedEvents: WebhookEvent[];
 	private transformFile: string;
 	private corsHeaders: boolean;
-	private onSubmit: (config: Partial<WebhookConfig>) => void;
+	private onSubmit: (config: Partial<WebhookConfig>) => unknown;
 
 	constructor(
 		app: App,
 		webhook: WebhookConfig,
-		onSubmit: (config: Partial<WebhookConfig>) => void
+		onSubmit: (config: Partial<WebhookConfig>) => unknown
 	) {
 		super(app);
 		this.selectedEvents = [...webhook.events];
@@ -1910,7 +2532,7 @@ class WebhookEditModal extends Modal {
 		const header = contentEl.createDiv({ cls: "tasknotes-webhook-modal-header" });
 		const headerIcon = header.createSpan({ cls: "tasknotes-webhook-modal-icon" });
 		setIcon(headerIcon, "webhook");
-		header.createEl("h2", { text: "Edit Webhook", cls: "tasknotes-webhook-modal-title" });
+		header.createEl("h2", { text: "Edit webhook", cls: "tasknotes-webhook-modal-title" });
 
 		// Events selection section
 		const eventsSection = contentEl.createDiv({ cls: "tasknotes-webhook-modal-section" });
@@ -1922,47 +2544,7 @@ class WebhookEditModal extends Modal {
 		eventsHeader.createEl("h3", { text: "Events to subscribe to" });
 
 		const eventsGrid = eventsSection.createDiv({ cls: "tasknotes-webhook-events-list" });
-		const availableEvents = [
-			{ id: "task.created", label: "Task Created", desc: "When new tasks are created" },
-			{ id: "task.updated", label: "Task Updated", desc: "When tasks are modified" },
-			{
-				id: "task.completed",
-				label: "Task Completed",
-				desc: "When tasks are marked complete",
-			},
-			{ id: "task.deleted", label: "Task Deleted", desc: "When tasks are deleted" },
-			{ id: "task.archived", label: "Task Archived", desc: "When tasks are archived" },
-			{ id: "task.unarchived", label: "Task Unarchived", desc: "When tasks are unarchived" },
-			{ id: "time.started", label: "Time Started", desc: "When time tracking starts" },
-			{ id: "time.stopped", label: "Time Stopped", desc: "When time tracking stops" },
-			{
-				id: "pomodoro.started",
-				label: "Pomodoro Started",
-				desc: "When pomodoro sessions begin",
-			},
-			{
-				id: "pomodoro.completed",
-				label: "Pomodoro Completed",
-				desc: "When pomodoro sessions finish",
-			},
-			{
-				id: "pomodoro.interrupted",
-				label: "Pomodoro Interrupted",
-				desc: "When pomodoro sessions are stopped",
-			},
-			{
-				id: "recurring.instance.completed",
-				label: "Recurring Instance Completed",
-				desc: "When recurring task instances complete",
-			},
-			{
-				id: "reminder.triggered",
-				label: "Reminder Triggered",
-				desc: "When task reminders activate",
-			},
-		];
-
-		availableEvents.forEach((event) => {
+		WEBHOOK_EVENT_OPTIONS.forEach((event) => {
 			new Setting(eventsGrid)
 				.setName(event.label)
 				.setDesc(event.desc)
@@ -1993,15 +2575,15 @@ class WebhookEditModal extends Modal {
 		});
 		const transformIcon = transformHeader.createSpan();
 		setIcon(transformIcon, "file-code");
-		transformHeader.createEl("h3", { text: "Transform Configuration (Optional)" });
+		transformHeader.createEl("h3", { text: "Transform configuration (optional)" });
 
 		new Setting(transformSection)
-			.setName("Transform File")
-			.setDesc("Path to a .js or .json file in your vault that transforms webhook payloads")
+			.setName("Transform file")
+			.setDesc("Path to a .json template file in your vault that transforms webhook payloads")
 			.addText((text) => {
 				text.inputEl.setAttribute("aria-label", "Transform file path");
 				return text
-					.setPlaceholder("discord-transform.js")
+					.setPlaceholder("simple-template.json")
 					.setValue(this.transformFile)
 					.onChange((value) => {
 						this.transformFile = value;
@@ -2015,12 +2597,12 @@ class WebhookEditModal extends Modal {
 		});
 		const corsIcon = corsHeader.createSpan();
 		setIcon(corsIcon, "settings");
-		corsHeader.createEl("h3", { text: "Headers Configuration" });
+		corsHeader.createEl("h3", { text: "Headers configuration" });
 
 		new Setting(corsSection)
 			.setName("Include custom headers")
 			.setDesc(
-				"Include TaskNotes headers (event type, signature, delivery ID). Turn off for Discord, Slack, and other services with strict CORS policies."
+				"Include tasknotes headers (event type, signature, delivery ID). Turn off for Discord, Slack, and other services with strict cors policies."
 			)
 			.addToggle((toggle) => {
 				toggle.toggleEl.setAttribute("aria-label", "Include custom headers");
@@ -2042,7 +2624,7 @@ class WebhookEditModal extends Modal {
 		cancelBtn.onclick = () => this.close();
 
 		const saveBtn = buttonContainer.createEl("button", {
-			text: "Save Changes",
+			text: "Save changes",
 			cls: "tasknotes-webhook-modal-btn save mod-cta",
 			attr: { "aria-label": "Save webhook changes" },
 		});
@@ -2055,11 +2637,13 @@ class WebhookEditModal extends Modal {
 				return;
 			}
 
-			this.onSubmit({
-				events: this.selectedEvents as any[],
-				transformFile: this.transformFile.trim() || undefined,
-				corsHeaders: this.corsHeaders,
-			});
+			runAsyncSettingCallback(() =>
+				this.onSubmit({
+					events: this.selectedEvents,
+					transformFile: this.transformFile.trim() || undefined,
+					corsHeaders: this.corsHeaders,
+				})
+			);
 
 			this.close();
 		};
@@ -2076,12 +2660,12 @@ class WebhookEditModal extends Modal {
  */
 class WebhookModal extends Modal {
 	private url = "";
-	private selectedEvents: string[] = [];
+	private selectedEvents: WebhookEvent[] = [];
 	private transformFile = "";
 	private corsHeaders = true;
-	private onSubmit: (config: Partial<WebhookConfig>) => void;
+	private onSubmit: (config: Partial<WebhookConfig>) => unknown;
 
-	constructor(app: App, onSubmit: (config: Partial<WebhookConfig>) => void) {
+	constructor(app: App, onSubmit: (config: Partial<WebhookConfig>) => unknown) {
 		super(app);
 		this.onSubmit = onSubmit;
 	}
@@ -2095,7 +2679,7 @@ class WebhookModal extends Modal {
 		const header = contentEl.createDiv({ cls: "tasknotes-webhook-modal-header" });
 		const headerIcon = header.createSpan({ cls: "tasknotes-webhook-modal-icon" });
 		setIcon(headerIcon, "webhook");
-		header.createEl("h2", { text: "Add Webhook", cls: "tasknotes-webhook-modal-title" });
+		header.createEl("h2", { text: "Add webhook", cls: "tasknotes-webhook-modal-title" });
 
 		// URL input section
 		const urlSection = contentEl.createDiv({ cls: "tasknotes-webhook-modal-section" });
@@ -2105,7 +2689,7 @@ class WebhookModal extends Modal {
 			.addText((text) => {
 				text.inputEl.setAttribute("aria-label", "Webhook URL");
 				return text
-					.setPlaceholder("https://your-service.com/webhook")
+					.setPlaceholder("HTTPS://your-service.com/webhook")
 					.setValue(this.url)
 					.onChange((value) => {
 						this.url = value;
@@ -2122,47 +2706,8 @@ class WebhookModal extends Modal {
 		eventsHeader.createEl("h3", { text: "Events to subscribe to" });
 
 		const eventsGrid = eventsSection.createDiv({ cls: "tasknotes-webhook-events-list" });
-		const availableEvents = [
-			{ id: "task.created", label: "Task Created", desc: "When new tasks are created" },
-			{ id: "task.updated", label: "Task Updated", desc: "When tasks are modified" },
-			{
-				id: "task.completed",
-				label: "Task Completed",
-				desc: "When tasks are marked complete",
-			},
-			{ id: "task.deleted", label: "Task Deleted", desc: "When tasks are deleted" },
-			{ id: "task.archived", label: "Task Archived", desc: "When tasks are archived" },
-			{ id: "task.unarchived", label: "Task Unarchived", desc: "When tasks are unarchived" },
-			{ id: "time.started", label: "Time Started", desc: "When time tracking starts" },
-			{ id: "time.stopped", label: "Time Stopped", desc: "When time tracking stops" },
-			{
-				id: "pomodoro.started",
-				label: "Pomodoro Started",
-				desc: "When pomodoro sessions begin",
-			},
-			{
-				id: "pomodoro.completed",
-				label: "Pomodoro Completed",
-				desc: "When pomodoro sessions finish",
-			},
-			{
-				id: "pomodoro.interrupted",
-				label: "Pomodoro Interrupted",
-				desc: "When pomodoro sessions are stopped",
-			},
-			{
-				id: "recurring.instance.completed",
-				label: "Recurring Instance Completed",
-				desc: "When recurring task instances complete",
-			},
-			{
-				id: "reminder.triggered",
-				label: "Reminder Triggered",
-				desc: "When task reminders activate",
-			},
-		];
 
-		availableEvents.forEach((event) => {
+		WEBHOOK_EVENT_OPTIONS.forEach((event) => {
 			new Setting(eventsGrid)
 				.setName(event.label)
 				.setDesc(event.desc)
@@ -2193,15 +2738,15 @@ class WebhookModal extends Modal {
 		});
 		const transformIcon = transformHeader.createSpan();
 		setIcon(transformIcon, "file-code");
-		transformHeader.createEl("h3", { text: "Transform Configuration (Optional)" });
+		transformHeader.createEl("h3", { text: "Transform configuration (optional)" });
 
 		new Setting(transformSection)
-			.setName("Transform File")
-			.setDesc("Path to a .js or .json file in your vault that transforms webhook payloads")
+			.setName("Transform file")
+			.setDesc("Path to a .json template file in your vault that transforms webhook payloads")
 			.addText((text) => {
 				text.inputEl.setAttribute("aria-label", "Transform file path");
 				return text
-					.setPlaceholder("discord-transform.js")
+					.setPlaceholder("simple-template.json")
 					.setValue(this.transformFile)
 					.onChange((value) => {
 						this.transformFile = value;
@@ -2215,13 +2760,9 @@ class WebhookModal extends Modal {
 		const helpHeader = transformHelp.createDiv({ cls: "tasknotes-webhook-help-header" });
 		const helpIcon = helpHeader.createSpan();
 		setIcon(helpIcon, "info");
-		helpHeader.createSpan({ text: "Transform files allow you to customize webhook payloads:" });
+		helpHeader.createSpan({ text: "JSON transform templates customize webhook payloads:" });
 
 		const helpList = transformHelp.createEl("ul", { cls: "tasknotes-webhook-help-list" });
-		const jsLi = helpList.createEl("li");
-		jsLi.createEl("strong", { text: ".js files:" });
-		jsLi.appendText(" Custom JavaScript transforms");
-
 		const jsonLi = helpList.createEl("li");
 		jsonLi.createEl("strong", { text: ".json files:" });
 		jsonLi.appendText(" Templates with ");
@@ -2234,7 +2775,7 @@ class WebhookModal extends Modal {
 		const helpExample = transformHelp.createDiv({ cls: "tasknotes-webhook-help-example" });
 		helpExample.createEl("strong", { text: "Example:" });
 		helpExample.appendText(" ");
-		helpExample.createEl("code", { text: "discord-transform.js" });
+		helpExample.createEl("code", { text: "simple-template.json" });
 
 		// CORS headers section
 		const corsSection = contentEl.createDiv({ cls: "tasknotes-webhook-modal-section" });
@@ -2243,12 +2784,12 @@ class WebhookModal extends Modal {
 		});
 		const corsIcon = corsHeader.createSpan();
 		setIcon(corsIcon, "settings");
-		corsHeader.createEl("h3", { text: "Headers Configuration" });
+		corsHeader.createEl("h3", { text: "Headers configuration" });
 
 		new Setting(corsSection)
 			.setName("Include custom headers")
 			.setDesc(
-				"Include TaskNotes headers (event type, signature, delivery ID). Turn off for Discord, Slack, and other services with strict CORS policies."
+				"Include tasknotes headers (event type, signature, delivery ID). Turn off for Discord, Slack, and other services with strict cors policies."
 			)
 			.addToggle((toggle) => {
 				toggle.toggleEl.setAttribute("aria-label", "Include custom headers");
@@ -2270,7 +2811,7 @@ class WebhookModal extends Modal {
 		cancelBtn.onclick = () => this.close();
 
 		const saveBtn = buttonContainer.createEl("button", {
-			text: "Add Webhook",
+			text: "Add webhook",
 			cls: "tasknotes-webhook-modal-btn save mod-cta",
 			attr: { "aria-label": "Create webhook" },
 		});
@@ -2288,12 +2829,14 @@ class WebhookModal extends Modal {
 				return;
 			}
 
-			this.onSubmit({
-				url: this.url.trim(),
-				events: this.selectedEvents as any[],
-				transformFile: this.transformFile.trim() || undefined,
-				corsHeaders: this.corsHeaders,
-			});
+			runAsyncSettingCallback(() =>
+				this.onSubmit({
+					url: this.url.trim(),
+					events: this.selectedEvents,
+					transformFile: this.transformFile.trim() || undefined,
+					corsHeaders: this.corsHeaders,
+				})
+			);
 
 			this.close();
 		};

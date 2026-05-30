@@ -1,6 +1,18 @@
-import { App, FuzzySuggestModal, FuzzyMatch, setIcon, Notice } from "obsidian";
+import {
+	App,
+	FuzzySuggestModal,
+	FuzzyMatch,
+	setIcon,
+	Notice,
+	TFile,
+	moment as obsidianMoment,
+} from "obsidian";
 import { TaskInfo } from "../types";
 import TaskNotesPlugin from "../main";
+import { getDatePart } from "../utils/dateUtils";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Modals/TaskActionPaletteModal" });
 
 export interface TaskAction {
 	id: string;
@@ -11,6 +23,30 @@ export interface TaskAction {
 	keywords: string[];
 	isApplicable: (task: TaskInfo, plugin: TaskNotesPlugin, targetDate: Date) => boolean;
 	execute: (task: TaskInfo, plugin: TaskNotesPlugin, targetDate: Date) => Promise<void>;
+}
+
+type DateActionProperty = "due" | "scheduled";
+
+interface QuickDatePreset {
+	id: string;
+	label: string;
+	value: string;
+	icon: string;
+	keywords: string[];
+}
+
+type MomentLike = {
+	format(format: string): string;
+	clone(): MomentLike;
+	add(amount: number, unit: string): MomentLike;
+	day(day: number): MomentLike;
+	isBefore(other: MomentLike): boolean;
+	isSame(other: MomentLike, unit: string): boolean;
+	startOf(unit: string): MomentLike;
+};
+
+function getMoment(): MomentLike {
+	return (obsidianMoment as unknown as () => MomentLike)();
 }
 
 export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
@@ -98,7 +134,7 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 				keywords: ["due", "date", "deadline", "set", "change"],
 				isApplicable: () => true,
 				execute: async (task) => {
-					this.plugin.openDueDateModal(task);
+					void this.plugin.openDueDateModal(task);
 				},
 			},
 			{
@@ -110,7 +146,7 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 				keywords: ["scheduled", "date", "schedule", "set", "change"],
 				isApplicable: () => true,
 				execute: async (task) => {
-					this.plugin.openScheduledDateModal(task);
+					void this.plugin.openScheduledDateModal(task);
 				},
 			},
 			{
@@ -140,6 +176,8 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 				},
 			}
 		);
+		this.addQuickDatePresetActions(actions, "scheduled");
+		this.addQuickDatePresetActions(actions, "due");
 
 		// Time tracking actions
 		const activeSession = this.plugin.getActiveTimeSession(this.task);
@@ -206,7 +244,7 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 				title: "Complete this occurrence",
 				description: "Mark this specific instance of the recurring task as complete",
 				icon: "check-circle",
-				category: "status",
+				category: "dates",
 				keywords: ["complete", "done", "finish", "recurring", "instance", "occurrence"],
 				isApplicable: (task, plugin, targetDate) => {
 					return !plugin.statusManager.isCompletedStatus(task.status);
@@ -242,8 +280,8 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 				isApplicable: () => true,
 				execute: async (task) => {
 					const file = this.plugin.app.vault.getAbstractFileByPath(task.path);
-					if (file) {
-						await this.plugin.app.workspace.getLeaf(true).openFile(file as any);
+					if (file instanceof TFile) {
+						await this.plugin.app.workspace.getLeaf(true).openFile(file);
 					}
 				},
 			},
@@ -259,7 +297,7 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 					try {
 						await navigator.clipboard.writeText(task.title);
 						new Notice("Task title copied to clipboard");
-					} catch (error) {
+					} catch {
 						new Notice("Failed to copy to clipboard");
 					}
 				},
@@ -275,15 +313,12 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 				execute: async (task) => {
 					try {
 						const file = this.plugin.app.vault.getAbstractFileByPath(task.path);
-						if (file) {
-							const linkText = this.plugin.app.metadataCache.fileToLinktext(
-								file as any,
-								""
-							);
+						if (file instanceof TFile) {
+							const linkText = this.plugin.app.metadataCache.fileToLinktext(file, "");
 							await navigator.clipboard.writeText(`[[${linkText}]]`);
 							new Notice("Task link copied to clipboard");
 						}
-					} catch (error) {
+					} catch {
 						new Notice("Failed to copy to clipboard");
 					}
 				},
@@ -308,6 +343,77 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 		);
 
 		return actions;
+	}
+
+	private getQuickDatePresets(): QuickDatePreset[] {
+		const today = getMoment();
+		const nextSaturday = today.clone().day(6);
+		if (nextSaturday.isBefore(today) || nextSaturday.isSame(today, "day")) {
+			nextSaturday.add(1, "week");
+		}
+
+		return [
+			{
+				id: "today",
+				label: "today",
+				value: today.format("YYYY-MM-DD"),
+				icon: "calendar-check",
+				keywords: ["today"],
+			},
+			{
+				id: "tomorrow",
+				label: "tomorrow",
+				value: today.clone().add(1, "day").format("YYYY-MM-DD"),
+				icon: "calendar-plus",
+				keywords: ["tomorrow"],
+			},
+			{
+				id: "this-weekend",
+				label: "this weekend",
+				value: nextSaturday.format("YYYY-MM-DD"),
+				icon: "calendar-days",
+				keywords: ["weekend", "saturday"],
+			},
+			{
+				id: "next-week",
+				label: "next week",
+				value: today.clone().day(1).add(1, "week").format("YYYY-MM-DD"),
+				icon: "calendar-plus",
+				keywords: ["next", "week", "monday"],
+			},
+			{
+				id: "next-month",
+				label: "next month",
+				value: today.clone().add(1, "month").startOf("month").format("YYYY-MM-DD"),
+				icon: "calendar-range",
+				keywords: ["next", "month"],
+			},
+		];
+	}
+
+	private addQuickDatePresetActions(actions: TaskAction[], property: DateActionProperty): void {
+		const propertyLabel = property === "scheduled" ? "scheduled date" : "due date";
+		const noticeLabel = property === "scheduled" ? "Scheduled date" : "Due date";
+		const verb = property === "scheduled" ? "Schedule" : "Set due";
+
+		this.getQuickDatePresets().forEach((preset) => {
+			actions.push({
+				id: `set-${property}-${preset.id}`,
+				title: `${verb} for ${preset.label}`,
+				description: `Set the task ${propertyLabel} to ${preset.label}`,
+				icon: preset.icon,
+				category: "dates",
+				keywords: [property, "date", "set", "change", ...preset.keywords],
+				isApplicable: (task) => {
+					const currentDate = task[property] ? getDatePart(task[property]) : undefined;
+					return currentDate !== preset.value;
+				},
+				execute: async (task) => {
+					await this.plugin.updateTaskProperty(task, property, preset.value);
+					new Notice(`${noticeLabel} set`);
+				},
+			});
+		});
 	}
 
 	getItems(): TaskAction[] {
@@ -373,7 +479,14 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 		});
 	}
 
-	async onChooseItem(action: TaskAction, evt: MouseEvent | KeyboardEvent) {
+	onChooseItem(action: TaskAction, evt: MouseEvent | KeyboardEvent): void {
+		void this.executeAction(action, evt);
+	}
+
+	private async executeAction(
+		action: TaskAction,
+		evt: MouseEvent | KeyboardEvent
+	): Promise<void> {
 		try {
 			// Refresh task data to ensure we have the latest information
 			const freshTask = await this.plugin.cacheManager.getTaskInfo(this.task.path);
@@ -385,10 +498,11 @@ export class TaskActionPaletteModal extends FuzzySuggestModal<TaskAction> {
 			await action.execute(freshTask, this.plugin, this.targetDate);
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : String(error);
-			console.error("Error executing action:", {
+			tasknotesLogger.error("Error executing action:", {
+				category: "persistence",
+				operation: "executing-action",
+				details: { actionId: action.id, taskPath: this.task.path },
 				error: errorMessage,
-				actionId: action.id,
-				taskPath: this.task.path,
 			});
 			new Notice(`Failed to execute action: ${errorMessage}`);
 		}

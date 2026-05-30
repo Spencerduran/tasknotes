@@ -1,13 +1,12 @@
 import { Extension, RangeSetBuilder, StateEffect } from "@codemirror/state";
+import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate } from "@codemirror/view";
 import {
-	Decoration,
-	DecorationSet,
-	EditorView,
-	ViewPlugin,
-	ViewUpdate,
-	WidgetType,
-} from "@codemirror/view";
-import { editorInfoField, editorLivePreviewField, EventRef, MarkdownView, parseLinktext } from "obsidian";
+	editorInfoField,
+	editorLivePreviewField,
+	EventRef,
+	MarkdownView,
+	parseLinktext,
+} from "obsidian";
 import TaskNotesPlugin from "../main";
 import {
 	EVENT_DATA_CHANGED,
@@ -18,6 +17,10 @@ import {
 } from "../types";
 import { TaskLinkDetectionService } from "../services/TaskLinkDetectionService";
 import { TaskLinkWidget } from "./TaskLinkWidget";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+import { resolveTaskLinkDisplayText } from "./taskLinkDisplayText";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Editor/TaskLinkOverlay" });
 
 // Define a state effect for task updates
 const taskUpdateEffect = StateEffect.define<{ taskPath?: string }>();
@@ -59,14 +62,18 @@ export function createTaskLinkViewPlugin(plugin: TaskNotesPlugin) {
 					this.refreshDecorations();
 				});
 
-				const taskDeleteListener = plugin.emitter.on(EVENT_TASK_DELETED, (data?: { path?: string }) => {
-					if (data?.path) {
-						lastKnownWidgets.delete(data.path);
+				const taskDeleteListener = plugin.emitter.on(
+					EVENT_TASK_DELETED,
+					(data?: { path?: string }) => {
+						if (data?.path) {
+							lastKnownWidgets.delete(data.path);
+						}
+						this.refreshDecorations();
 					}
-					this.refreshDecorations();
-				});
+				);
 
 				const dateChangeListener = plugin.emitter.on(EVENT_DATE_CHANGED, () => {
+					lastKnownWidgets.clear();
 					this.refreshDecorations();
 				});
 
@@ -93,10 +100,14 @@ export function createTaskLinkViewPlugin(plugin: TaskNotesPlugin) {
 							activeWidgets.clear();
 
 							this.view.dispatch({
-								effects: [taskUpdateEffect.of({ })],
+								effects: [taskUpdateEffect.of({})],
 							});
 						} catch (error) {
-							console.error("Error dispatching task link update:", error);
+							tasknotesLogger.error("Error dispatching task link update:", {
+								category: "validation",
+								operation: "dispatching-task-link-update",
+								error: error,
+							});
 						}
 					});
 				}
@@ -119,7 +130,7 @@ export function createTaskLinkViewPlugin(plugin: TaskNotesPlugin) {
 						this.decorations = Decoration.none;
 						return;
 					}
-				} catch (error) {
+				} catch {
 					this.decorations = Decoration.none;
 					return;
 				}
@@ -170,9 +181,19 @@ export function createTaskLinkViewPlugin(plugin: TaskNotesPlugin) {
 					const editorInfo = view.state.field(editorInfoField, false);
 					const currentFile = editorInfo?.file?.path;
 
-					return buildTaskLinkDecorations(view.state, plugin, activeWidgets, currentFile, lastKnownWidgets);
+					return buildTaskLinkDecorations(
+						view.state,
+						plugin,
+						activeWidgets,
+						currentFile,
+						lastKnownWidgets
+					);
 				} catch (error) {
-					console.error("Error building task link decorations:", error);
+					tasknotesLogger.error("Error building task link decorations:", {
+						category: "persistence",
+						operation: "building-task-link-decorations",
+						error: error,
+					});
 					return Decoration.none;
 				}
 			}
@@ -327,11 +348,19 @@ export function buildTaskLinkDecorations(
 					const widgetKey = `${resolvedPath}-${link.start}-${link.end}`;
 
 					// Always create a new widget with the current task info
+					const displayText =
+						link.type === "markdown"
+							? resolveTaskLinkDisplayText(
+									parsed.displayText,
+									taskInfo.path,
+									linkPath
+								)
+							: parsed.displayText;
 					const newWidget = new TaskLinkWidget(
 						taskInfo,
 						plugin,
 						link.match,
-						parsed.displayText
+						displayText
 					);
 
 					// Check if we need to update the cached widget
@@ -345,7 +374,7 @@ export function buildTaskLinkDecorations(
 
 					// Create a replacement decoration that replaces the wikilink with our widget
 					const decoration = Decoration.replace({
-						widget: activeWidgets.get(widgetKey) as WidgetType,
+						widget: activeWidgets.get(widgetKey),
 						inclusive: true,
 					});
 
@@ -361,24 +390,31 @@ export function buildTaskLinkDecorations(
 						continue;
 					}
 
-					const fallbackWidget = lastKnownWidgets.get(resolvedPath)!;
+					const fallbackWidget = lastKnownWidgets.get(resolvedPath);
+					if (!fallbackWidget) {
+						continue;
+					}
 					const widgetKey = `${resolvedPath}-${link.start}-${link.end}`;
 					activeWidgets.set(widgetKey, fallbackWidget);
 
 					const decoration = Decoration.replace({
-						widget: fallbackWidget as WidgetType,
+						widget: fallbackWidget,
 						inclusive: true,
 					});
 
 					builder.add(link.start, link.end, decoration);
 				}
-			} catch (error) {
+			} catch {
 				// If there's any error, skip this link
 				continue;
 			}
 		}
 	} catch (error) {
-		console.error("Error in buildTaskLinkDecorations:", error);
+		tasknotesLogger.error("Error in buildTaskLinkDecorations:", {
+			category: "persistence",
+			operation: "buildtasklinkdecorations",
+			error: error,
+		});
 	}
 
 	return builder.finish();
@@ -478,7 +514,7 @@ function parseMarkdownLinkSync(
 	// URL decode the link path - this is crucial for markdown links
 	try {
 		linkPath = decodeURIComponent(linkPath);
-	} catch (error) {
+	} catch {
 		// If decoding fails, use the original path
 	}
 
@@ -524,7 +560,7 @@ function resolveLinkPathSync(
 		}
 
 		return file.path;
-	} catch (error) {
+	} catch {
 		return null;
 	}
 }
@@ -566,7 +602,7 @@ function getTaskInfoSync(filePath: string, plugin: TaskNotesPlugin): TaskInfo | 
 		}
 
 		return null;
-	} catch (error) {
+	} catch {
 		return null;
 	}
 }
@@ -593,7 +629,11 @@ export { taskUpdateEffect };
 export function dispatchTaskUpdate(view: EditorView, taskPath?: string): void {
 	// Validate that view is a proper EditorView with dispatch method
 	if (!view || typeof view.dispatch !== "function") {
-		console.warn("Invalid EditorView passed to dispatchTaskUpdate:", view);
+		tasknotesLogger.warn("Invalid EditorView passed to dispatchTaskUpdate:", {
+			category: "validation",
+			operation: "invalid-editorview-passed-dispatchtaskupdate",
+			details: { value: view },
+		});
 		return;
 	}
 
@@ -602,7 +642,11 @@ export function dispatchTaskUpdate(view: EditorView, taskPath?: string): void {
 			effects: [taskUpdateEffect.of({ taskPath })],
 		});
 	} catch (error) {
-		console.error("Error dispatching task update:", error);
+		tasknotesLogger.error("Error dispatching task update:", {
+			category: "validation",
+			operation: "dispatching-task-update",
+			error: error,
+		});
 	}
 }
 

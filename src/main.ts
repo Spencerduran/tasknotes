@@ -1,13 +1,12 @@
-/* eslint-disable no-console */
 import {
 	Notice,
 	Plugin,
 	WorkspaceLeaf,
 	Editor,
-	MarkdownView,
+	Menu,
+	TAbstractFile,
 	TFile,
 	getLanguage,
-	normalizePath,
 } from "obsidian";
 import { format } from "date-fns";
 import {
@@ -17,7 +16,6 @@ import {
 	appHasDailyNotesPluginLoaded,
 } from "obsidian-daily-notes-interface";
 import { TaskNotesSettings } from "./types/settings";
-import { DEFAULT_SETTINGS } from "./settings/defaults";
 import { generateBasesFileTemplate } from "./templates/defaultBasesFiles";
 import {
 	MINI_CALENDAR_VIEW_TYPE,
@@ -30,9 +28,10 @@ import {
 import { TaskCreationModal } from "./modals/TaskCreationModal";
 import { TaskEditModal } from "./modals/TaskEditModal";
 import { openTaskSelector } from "./modals/TaskSelectorWithCreateModal";
+import { ProjectSelectModal } from "./modals/ProjectSelectModal";
 import { PomodoroService } from "./services/PomodoroService";
 import { formatTime, getActiveTimeEntry } from "./utils/helpers";
-import { convertUTCToLocalCalendarDate, getCurrentTimestamp } from "./utils/dateUtils";
+import { convertUTCToLocalCalendarDate } from "./utils/dateUtils";
 import { TaskManager } from "./utils/TaskManager";
 import { DependencyCache } from "./utils/DependencyCache";
 import { RequestDeduplicator, PredictivePrefetcher } from "./utils/RequestDeduplicator";
@@ -43,22 +42,17 @@ import { PriorityManager } from "./services/PriorityManager";
 import { TaskService } from "./services/TaskService";
 import { FilterService } from "./services/FilterService";
 import { TaskStatsService } from "./services/TaskStatsService";
-import { ViewPerformanceService } from "./services/ViewPerformanceService";
+import type { ViewPerformanceService } from "./services/ViewPerformanceService";
 import { AutoArchiveService } from "./services/AutoArchiveService";
 import { ViewStateManager } from "./services/ViewStateManager";
 import { DragDropManager } from "./utils/DragDropManager";
-import {
-	formatDateForStorage,
-	createUTCDateFromLocalCalendarDate,
-	parseDateToLocal,
-	getTodayLocal,
-} from "./utils/dateUtils";
+import { formatDateForStorage, parseDateToLocal, getTodayLocal } from "./utils/dateUtils";
 import { ICSSubscriptionService } from "./services/ICSSubscriptionService";
 import { ICSNoteService } from "./services/ICSNoteService";
-import { StatusBarService } from "./services/StatusBarService";
+import { StatusBarService } from "./ui/StatusBarService";
 import { ProjectSubtasksService } from "./services/ProjectSubtasksService";
 import { ExpandedProjectsService } from "./services/ExpandedProjectsService";
-import { NotificationService } from "./services/NotificationService";
+import { NotificationService } from "./ui/NotificationService";
 import { AutoExportService } from "./services/AutoExportService";
 // Type-only import for HTTPAPIService (actual import is dynamic on desktop only)
 import type { HTTPAPIService } from "./services/HTTPAPIService";
@@ -68,24 +62,52 @@ import { GoogleCalendarService } from "./services/GoogleCalendarService";
 import { MicrosoftCalendarService } from "./services/MicrosoftCalendarService";
 import { CalendarProviderRegistry } from "./services/CalendarProvider";
 import { TaskCalendarSyncService } from "./services/TaskCalendarSyncService";
+import { addTaskToProject, assignTaskAsSubtask } from "./services/taskRelationshipActions";
 import {
 	initializeAfterLayoutReady,
 	initializeCalendarProviders,
 	registerBasesIntegration,
 } from "./bootstrap/pluginBootstrap";
+import { cleanupPluginRuntime, initializePluginRuntime } from "./bootstrap/pluginRuntime";
+import { ensureDefaultBasesViewFiles } from "./bootstrap/defaultBasesFiles";
+import { buildCurrentNoteConversionTaskInfo } from "./services/task-service/currentNoteConversion";
+import { applyParentNoteProjectDefault } from "./utils/taskCreationPrepopulation";
+import { applySearchQueryToView } from "./utils/obsidianSearchView";
+import { TaskContextMenu } from "./components/TaskContextMenu";
 import {
-	cleanupPluginRuntime,
-	initializePluginRuntime,
-} from "./bootstrap/pluginRuntime";
+	LoadedSettingsData,
+	buildSettingsDataForSave,
+	buildSettingsFromLoadedData,
+	loadPluginSettingsDataWithRetry,
+	pluginDataFileExists,
+} from "./settings/settingsPersistence";
+import { startDateChangeDetection } from "./bootstrap/dateChangeDetection";
+import { createTaskNotesLogger } from "./utils/tasknotesLogger";
+import {
+	createTaskNotesPerformanceProfiler,
+	TaskNotesPerformanceProfiler,
+} from "./utils/PerformanceProfiler";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Main" });
+
+type DailyNoteMoment = Parameters<typeof getDailyNote>[0];
+type TaskLinkDetectionServiceInstance =
+	import("./services/TaskLinkDetectionService").TaskLinkDetectionService;
+type TaskLinkMatch = ReturnType<TaskLinkDetectionServiceInstance["findWikilinks"]>[number];
+type SubmenuMenuItem = {
+	setSubmenu(): Menu;
+};
+
+function getSubmenu(item: unknown): Menu {
+	return (item as SubmenuMenuItem).setSubmenu();
+}
 
 export default class TaskNotesPlugin extends Plugin {
 	settings: TaskNotesSettings;
 	i18n: I18nService;
-
-	// Date change detection for refreshing task states at midnight
-	private lastKnownDate: string = new Date().toDateString();
-	private dateCheckInterval: number;
-	private midnightTimeout: number;
+	private settingsLoadCompromised = false;
+	private settingsDataSavePromise: Promise<void> | null = null;
+	private settingsDataSaveRequested = false;
 
 	// Ready promise to signal when initialization is complete
 	private readyPromise: Promise<void>;
@@ -103,6 +125,7 @@ export default class TaskNotesPlugin extends Plugin {
 	predictivePrefetcher: PredictivePrefetcher;
 	domReconciler: DOMReconciler;
 	uiStateManager: UIStateManager;
+	performanceProfiler: TaskNotesPerformanceProfiler;
 
 	// Pomodoro service
 	pomodoroService: PomodoroService;
@@ -124,8 +147,8 @@ export default class TaskNotesPlugin extends Plugin {
 
 	// Task selection service for batch operations
 	taskSelectionService: import("./services/TaskSelectionService").TaskSelectionService;
-	workspaceNavigationService: import("./services/WorkspaceNavigationService").WorkspaceNavigationService;
-	taskActionCoordinator: import("./services/TaskActionCoordinator").TaskActionCoordinator;
+	workspaceNavigationService: import("./ui/WorkspaceNavigationService").WorkspaceNavigationService;
+	taskActionCoordinator: import("./ui/TaskActionCoordinator").TaskActionCoordinator;
 	settingsLifecycleService: import("./services/SettingsLifecycleService").SettingsLifecycleService;
 	commandRegistry: import("./commands/TranslatedCommandRegistry").TranslatedCommandRegistry;
 
@@ -154,6 +177,9 @@ export default class TaskNotesPlugin extends Plugin {
 	// HTTP API service
 	apiService?: HTTPAPIService;
 
+	// Public JavaScript API for in-vault scripts
+	api: import("./api/TaskNotesAPI").TaskNotesPublicAPI;
+
 	// OAuth service
 	oauthService: OAuthService;
 
@@ -168,6 +194,7 @@ export default class TaskNotesPlugin extends Plugin {
 
 	// Task-to-Google Calendar sync service
 	taskCalendarSyncService: TaskCalendarSyncService;
+	taskFileLifecycleReconciliationService?: import("./services/TaskFileLifecycleReconciliationService").TaskFileLifecycleReconciliationService;
 
 	// mdbase-spec generation service
 	mdbaseSpecService: import("./services/MdbaseSpecService").MdbaseSpecService;
@@ -176,7 +203,7 @@ export default class TaskNotesPlugin extends Plugin {
 	basesFilterConverter: import("./services/BasesFilterConverter").BasesFilterConverter;
 
 	// Event listener cleanup
-	taskUpdateListenerForEditor: import("obsidian").EventRef | null = null;
+	taskUpdateListenerForEditor: unknown = null;
 	relationshipsReadingModeCleanup: (() => void) | null = null;
 	taskCardReadingModeCleanup: (() => void) | null = null;
 
@@ -209,7 +236,7 @@ export default class TaskNotesPlugin extends Plugin {
 			if (obsidianLanguage) {
 				return obsidianLanguage;
 			}
-		} catch (error) {
+		} catch {
 			// Silently continue to next attempt if getLanguage() fails
 		}
 
@@ -234,6 +261,13 @@ export default class TaskNotesPlugin extends Plugin {
 		});
 
 		await this.loadSettings();
+		this.performanceProfiler = createTaskNotesPerformanceProfiler({
+			isEnabled: () => this.settings?.enableDebugLogging === true,
+			logger: createTaskNotesLogger({
+				tag: "PerformanceProfiler",
+				isDebugEnabled: () => this.settings?.enableDebugLogging === true,
+			}),
+		});
 
 		this.i18n = createI18nService({
 			initialLocale: this.settings.uiLanguage ?? "system",
@@ -251,6 +285,7 @@ export default class TaskNotesPlugin extends Plugin {
 		});
 
 		await initializePluginRuntime(this);
+		this.registerTaskNotesFileMenuActions();
 
 		// Start migration check early (before views can be opened)
 		this.migrationPromise = this.performEarlyMigrationCheck();
@@ -260,11 +295,64 @@ export default class TaskNotesPlugin extends Plugin {
 
 		// Defer expensive initialization until layout is ready
 		this.app.workspace.onLayoutReady(() => {
-			this.initializeAfterLayoutReady();
+			void this.initializeAfterLayoutReady();
 		});
 
 		// At the very end of onload, resolve the promise to signal readiness
 		this.resolveReady();
+	}
+
+	private registerTaskNotesFileMenuActions(): void {
+		this.registerEvent(
+			this.app.workspace.on("file-menu", (menu, file, source) => {
+				this.addTaskNotesFileMenuActions(menu, file, source);
+			})
+		);
+	}
+
+	addTaskNotesFileMenuActions(menu: Menu, file: TAbstractFile, source?: string): void {
+		if (source === "tasknotes-context-menu") {
+			return;
+		}
+
+		if (!(file instanceof TFile)) {
+			return;
+		}
+
+		const metadata = this.app.metadataCache.getFileCache(file);
+		if (!metadata?.frontmatter || !this.cacheManager.isTaskFile(metadata.frontmatter)) {
+			return;
+		}
+
+		menu.addSeparator();
+		menu.addItem((item) => {
+			item.setTitle(this.i18n.translate("modals.taskEdit.title"));
+			item.setIcon("pencil");
+			item.setSection("tasknotes");
+			item.onClick(() => {
+				void this.openTaskEditModalForFile(file);
+			});
+		});
+
+		const task = this.cacheManager.getCachedTaskInfoSync(file.path);
+		if (!task) {
+			return;
+		}
+
+		menu.addItem((item) => {
+			item.setTitle(this.i18n.translate("common.appName"));
+			item.setIcon("list-checks");
+			item.setSection("tasknotes");
+			const submenu = getSubmenu(item);
+			TaskContextMenu.addToMenu(submenu, {
+				task,
+				plugin: this,
+				targetDate: getTodayLocal(),
+				onUpdate: () => {
+					this.app.workspace.trigger("tasknotes:refresh-views");
+				},
+			});
+		});
 	}
 
 	/**
@@ -278,7 +366,7 @@ export default class TaskNotesPlugin extends Plugin {
 	 * Initialize heavy services lazily in the background
 	 */
 	initializeServicesLazily(): void {
-		import("./bootstrap/pluginBootstrap").then(({ initializeServicesLazily }) => {
+		void import("./bootstrap/pluginBootstrap").then(({ initializeServicesLazily }) => {
 			initializeServicesLazily(this);
 		});
 	}
@@ -290,19 +378,14 @@ export default class TaskNotesPlugin extends Plugin {
 		try {
 			// Simple approach: just trigger the lazy index building once
 			// This is much more efficient than processing individual files
-			const warmupStartTime = Date.now();
-
 			// Trigger index building with a single call - this will process all files internally
 			this.cacheManager.getTasksForDate(new Date().toISOString().split("T")[0]);
-
-			const duration = Date.now() - warmupStartTime;
-			// Only log slow warmup for debugging large vaults
-			if (duration > 2000) {
-				// eslint-disable-next-line no-console
-				console.log(`[TaskNotes] Project indexes warmed up in ${duration}ms`);
-			}
 		} catch (error) {
-			console.error("[TaskNotes] Error during project index warmup:", error);
+			tasknotesLogger.error("[TaskNotes] Error during project index warmup:", {
+				category: "internal",
+				operation: "project-index-warmup",
+				error: error,
+			});
 		}
 	}
 
@@ -310,11 +393,6 @@ export default class TaskNotesPlugin extends Plugin {
 	 * Public method for views to wait for readiness
 	 */
 	async onReady(): Promise<void> {
-		// If readyPromise doesn't exist, plugin hasn't started onload yet
-		if (!this.readyPromise) {
-			throw new Error("Plugin not yet initialized");
-		}
-
 		await this.readyPromise;
 	}
 
@@ -330,7 +408,7 @@ export default class TaskNotesPlugin extends Plugin {
 		this.registerEvent(
 			this.emitter.on(EVENT_TASK_UPDATED, () => {
 				// Small delay to ensure task state changes are fully propagated
-				setTimeout(() => {
+				window.setTimeout(() => {
 					this.statusBarService.requestUpdate();
 				}, 100);
 			})
@@ -340,7 +418,7 @@ export default class TaskNotesPlugin extends Plugin {
 		this.registerEvent(
 			this.emitter.on(EVENT_DATA_CHANGED, () => {
 				// Small delay to ensure data changes are fully propagated
-				setTimeout(() => {
+				window.setTimeout(() => {
 					this.statusBarService.requestUpdate();
 				}, 100);
 			})
@@ -351,7 +429,7 @@ export default class TaskNotesPlugin extends Plugin {
 			// Listen for Pomodoro start events
 			this.registerEvent(
 				this.emitter.on("pomodoro-start", () => {
-					setTimeout(() => {
+					window.setTimeout(() => {
 						this.statusBarService.requestUpdate();
 					}, 100);
 				})
@@ -360,7 +438,7 @@ export default class TaskNotesPlugin extends Plugin {
 			// Listen for Pomodoro stop events
 			this.registerEvent(
 				this.emitter.on("pomodoro-stop", () => {
-					setTimeout(() => {
+					window.setTimeout(() => {
 						this.statusBarService.requestUpdate();
 					}, 100);
 				})
@@ -369,7 +447,7 @@ export default class TaskNotesPlugin extends Plugin {
 			// Listen for Pomodoro state changes
 			this.registerEvent(
 				this.emitter.on("pomodoro-state-changed", () => {
-					setTimeout(() => {
+					window.setTimeout(() => {
 						this.statusBarService.requestUpdate();
 					}, 100);
 				})
@@ -387,21 +465,22 @@ export default class TaskNotesPlugin extends Plugin {
 	 */
 	private async performEarlyMigrationCheck(): Promise<void> {
 		try {
-			console.log("TaskNotes: Starting early migration check...");
-
 			// Initialize saved views (handles migration if needed)
 			await this.viewStateManager.initializeSavedViews();
 
 			// Perform view state migration if needed (this is silent and fast)
 			if (this.viewStateManager.needsMigration()) {
-				console.log("TaskNotes: Performing view state migration...");
 				await this.viewStateManager.performMigration();
 			}
 
 			// Migration check complete
 			this.migrationComplete = true;
 		} catch (error) {
-			console.error("Error during early migration check:", error);
+			tasknotesLogger.error("Error during early migration check:", {
+				category: "configuration",
+				operation: "early-migration-check",
+				error: error,
+			});
 			// Don't fail the entire plugin load due to migration check issues
 			this.migrationComplete = true;
 		}
@@ -420,12 +499,14 @@ export default class TaskNotesPlugin extends Plugin {
 				const showReleaseNotes = this.settings.showReleaseNotesOnUpdate ?? true;
 				if (showReleaseNotes) {
 					// Show release notes after a delay to ensure UI is ready
-					setTimeout(async () => {
-						await this.activateReleaseNotesView();
-						// Update lastSeenVersion immediately after showing the release notes
-						// This ensures they only show once per version
-						this.settings.lastSeenVersion = currentVersion;
-						await this.saveSettings();
+					window.setTimeout(() => {
+						void (async () => {
+							await this.activateReleaseNotesView();
+							// Update lastSeenVersion immediately after showing the release notes
+							// This ensures they only show once per version
+							this.settings.lastSeenVersion = currentVersion;
+							await this.saveSettings();
+						})();
 					}, 1500); // Slightly longer delay than migration to avoid conflicts
 				} else {
 					// Still update lastSeenVersion even if not showing release notes
@@ -440,7 +521,11 @@ export default class TaskNotesPlugin extends Plugin {
 				await this.saveSettings();
 			}
 		} catch (error) {
-			console.error("Error checking for version update:", error);
+			tasknotesLogger.error("Error checking for version update:", {
+				category: "configuration",
+				operation: "checking-version-update",
+				error: error,
+			});
 		}
 	}
 
@@ -454,7 +539,7 @@ export default class TaskNotesPlugin extends Plugin {
 
 		// Additional safety check - wait until migration is marked complete
 		while (!this.migrationComplete) {
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			await new Promise((resolve) => window.setTimeout(resolve, 50));
 		}
 	}
 
@@ -477,7 +562,7 @@ export default class TaskNotesPlugin extends Plugin {
 			}
 		} else if (force) {
 			// Full cache clear if forcing
-			this.cacheManager.clearAllCaches();
+			void this.cacheManager.clearAllCaches();
 
 			// Clear task link detection cache completely
 			if (this.taskLinkDetectionService) {
@@ -488,7 +573,7 @@ export default class TaskNotesPlugin extends Plugin {
 		// Only emit refresh event if triggerRefresh is true
 		if (triggerRefresh) {
 			// Use requestAnimationFrame for better UI timing instead of setTimeout
-			requestAnimationFrame(() => {
+			window.requestAnimationFrame(() => {
 				this.emitter.trigger(EVENT_DATA_CHANGED);
 			});
 		}
@@ -498,189 +583,57 @@ export default class TaskNotesPlugin extends Plugin {
 	 * Set up date change detection to refresh task states when the date rolls over
 	 */
 	setupDateChangeDetection(): void {
-		// Check for date changes every minute
-		const checkDateChange = () => {
-			const currentDate = new Date().toDateString();
-			if (currentDate !== this.lastKnownDate) {
-				this.lastKnownDate = currentDate;
-				// Emit date change event to trigger UI refresh
-				this.emitter.trigger(EVENT_DATE_CHANGED);
-			}
-		};
-
-		// Set up regular interval to check for date changes
-		this.dateCheckInterval = window.setInterval(checkDateChange, 60000); // Check every minute
-		this.registerInterval(this.dateCheckInterval);
-
-		// Schedule precise check at next midnight for better timing
-		this.scheduleNextMidnightCheck();
-	}
-
-	/**
-	 * Schedule a precise check at the next midnight
-	 */
-	private scheduleNextMidnightCheck(): void {
-		const now = new Date();
-		const midnight = new Date(now);
-		midnight.setHours(24, 0, 0, 0); // Next midnight
-
-		const msUntilMidnight = midnight.getTime() - now.getTime();
-
-		// Clear any existing midnight timeout
-		if (this.midnightTimeout) {
-			window.clearTimeout(this.midnightTimeout);
-		}
-
-		this.midnightTimeout = window.setTimeout(() => {
-			// Force immediate date change check at midnight
-			const currentDate = new Date().toDateString();
-			if (currentDate !== this.lastKnownDate) {
-				this.lastKnownDate = currentDate;
-				this.emitter.trigger(EVENT_DATE_CHANGED);
-			}
-
-			// Schedule the next midnight check
-			this.scheduleNextMidnightCheck();
-		}, msUntilMidnight);
-
-		// Register the timeout for cleanup
-		this.registerInterval(this.midnightTimeout);
+		startDateChangeDetection({
+			registerTimer: (timerId) => this.registerInterval(timerId),
+			emitDateChanged: () => this.emitter.trigger(EVENT_DATE_CHANGED),
+		});
 	}
 
 	onunload() {
 		void cleanupPluginRuntime(this);
 	}
 
+	private async pluginDataFileExists(): Promise<boolean> {
+		return pluginDataFileExists(this);
+	}
+
+	private async loadSettingsData(): Promise<LoadedSettingsData | null> {
+		this.settingsLoadCompromised = false;
+
+		const result = await loadPluginSettingsDataWithRetry(this);
+		this.settingsLoadCompromised = result.compromised;
+		if (result.compromised) {
+			tasknotesLogger.error("Settings data could not be read safely", {
+				category: "internal",
+				operation: "load-settings-data",
+				details: {
+					reason: "Settings data file exists, but Obsidian returned no settings data.",
+					settingsSavesBlocked: true,
+				},
+			});
+		}
+		return result.data;
+	}
+
 	async loadSettings() {
-		const loadedData = await this.loadData();
+		const loadedData = await this.loadSettingsData();
+		const { settings, shouldPersistMigratedSettings } = buildSettingsFromLoadedData(loadedData);
+		this.settings = settings;
 
-		// Migration: Remove old useNativeMetadataCache setting if it exists
-		if (loadedData && "useNativeMetadataCache" in loadedData) {
-			delete loadedData.useNativeMetadataCache;
-		}
-
-		// Migration: Add API settings defaults if they don't exist
-		if (loadedData && typeof loadedData.enableAPI === "undefined") {
-			loadedData.enableAPI = false;
-		}
-		if (loadedData && typeof loadedData.apiPort === "undefined") {
-			loadedData.apiPort = 8080;
-		}
-		if (loadedData && typeof loadedData.apiAuthToken === "undefined") {
-			loadedData.apiAuthToken = "";
-		}
-		if (loadedData && typeof loadedData.enableMCP === "undefined") {
-			loadedData.enableMCP = false;
-		}
-
-		// Migration: Migrate statusSuggestionTrigger to nlpTriggers if needed
-		if (loadedData && !loadedData.nlpTriggers && loadedData.statusSuggestionTrigger !== undefined) {
-			// eslint-disable-next-line @typescript-eslint/no-require-imports
-			const { DEFAULT_NLP_TRIGGERS } = require("./settings/defaults");
-			loadedData.nlpTriggers = {
-				triggers: [...DEFAULT_NLP_TRIGGERS.triggers],
-			};
-			// Update status trigger if it was customized
-			const statusTriggerIndex = loadedData.nlpTriggers.triggers.findIndex(
-				(t: any) => t.propertyId === "status"
-			);
-			if (statusTriggerIndex !== -1 && loadedData.statusSuggestionTrigger) {
-				loadedData.nlpTriggers.triggers[statusTriggerIndex].trigger =
-					loadedData.statusSuggestionTrigger;
-			}
-		}
-
-		// Migration: Initialize modal fields configuration if not present
-		if (loadedData && !loadedData.modalFieldsConfig) {
-			// eslint-disable-next-line @typescript-eslint/no-require-imports
-			const { initializeFieldConfig } = require("./utils/fieldConfigDefaults");
-			loadedData.modalFieldsConfig = initializeFieldConfig(
-				undefined,
-				loadedData.userFields
-			);
-		}
-
-		// Migration: Force enableBases to true (issue #1187)
-		// The enableBases toggle was removed in V4 (bases is always-on), but users who
-		// had disabled it in pre-V4 still have enableBases: false saved. This prevents
-		// view registration and causes "Unknown view types" errors.
-		if (loadedData && loadedData.enableBases === false) {
-			loadedData.enableBases = true;
-		}
-
-		// Deep merge settings with proper migration for nested objects
-		this.settings = {
-			...DEFAULT_SETTINGS,
-			...loadedData,
-			// Deep merge field mapping to ensure new fields get default values
-			fieldMapping: {
-				...DEFAULT_SETTINGS.fieldMapping,
-				...(loadedData?.fieldMapping || {}),
-			},
-			// Deep merge task creation defaults to ensure new fields get default values
-			taskCreationDefaults: {
-				...DEFAULT_SETTINGS.taskCreationDefaults,
-				...(loadedData?.taskCreationDefaults || {}),
-			},
-			// Deep merge calendar view settings to ensure new fields get default values
-			calendarViewSettings: {
-				...DEFAULT_SETTINGS.calendarViewSettings,
-				...(loadedData?.calendarViewSettings || {}),
-			},
-			// Deep merge command file mapping to ensure new commands get defaults
-			commandFileMapping: {
-				...DEFAULT_SETTINGS.commandFileMapping,
-				...(loadedData?.commandFileMapping || {}),
-			},
-			// Deep merge ICS integration settings to ensure new fields get default values
-			icsIntegration: {
-				...DEFAULT_SETTINGS.icsIntegration,
-				...(loadedData?.icsIntegration || {}),
-			},
-			// Deep merge NLP triggers to ensure new triggers get defaults
-			nlpTriggers: {
-				...DEFAULT_SETTINGS.nlpTriggers,
-				...(loadedData?.nlpTriggers || {}),
-				triggers: loadedData?.nlpTriggers?.triggers || DEFAULT_SETTINGS.nlpTriggers.triggers,
-			},
-			// Modal fields configuration (already migrated above if needed)
-			modalFieldsConfig: loadedData?.modalFieldsConfig,
-			// Array handling - maintain existing arrays or use defaults
-			customStatuses: loadedData?.customStatuses || DEFAULT_SETTINGS.customStatuses,
-			customPriorities: loadedData?.customPriorities || DEFAULT_SETTINGS.customPriorities,
-			savedViews: loadedData?.savedViews || DEFAULT_SETTINGS.savedViews,
-		};
-
-		// Check if we added any new field mappings or calendar settings and save if needed
-		const hasNewFields = Object.keys(DEFAULT_SETTINGS.fieldMapping).some(
-			(key) => !loadedData?.fieldMapping?.[key]
-		);
-		const hasNewCalendarSettings = Object.keys(DEFAULT_SETTINGS.calendarViewSettings).some(
-			(key) =>
-				!loadedData?.calendarViewSettings?.[
-					key as keyof typeof DEFAULT_SETTINGS.calendarViewSettings
-				]
-		);
-		const hasNewCommandMappings = Object.keys(DEFAULT_SETTINGS.commandFileMapping).some(
-			(key) => !loadedData?.commandFileMapping?.[key]
-		);
-
-		if (hasNewFields || hasNewCalendarSettings || hasNewCommandMappings) {
+		if (shouldPersistMigratedSettings) {
 			// Save the migrated settings to include new field mappings (non-blocking)
-			setTimeout(async () => {
-				try {
-					const data = (await this.loadData()) || {};
-					// Merge only settings properties, preserving non-settings data
-					const settingsKeys = Object.keys(
-						DEFAULT_SETTINGS
-					) as (keyof TaskNotesSettings)[];
-					for (const key of settingsKeys) {
-						data[key] = this.settings[key];
+			window.setTimeout(() => {
+				void (async () => {
+					try {
+						await this.saveSettingsDataOnly();
+					} catch (error) {
+						tasknotesLogger.error("Failed to save migrated settings:", {
+							category: "configuration",
+							operation: "save-migrated-settings",
+							error: error,
+						});
 					}
-					await this.saveData(data);
-				} catch (error) {
-					console.error("Failed to save migrated settings:", error);
-				}
+				})();
 			}, 100);
 		}
 
@@ -696,14 +649,56 @@ export default class TaskNotesPlugin extends Plugin {
 	 * Intended for background/internal updates (e.g., sync token writes).
 	 */
 	async saveSettingsDataOnly(): Promise<void> {
-		// Load existing plugin data to preserve non-settings data like pomodoroHistory
-		const data = (await this.loadData()) || {};
-		// Merge only settings properties, preserving non-settings data
-		const settingsKeys = Object.keys(DEFAULT_SETTINGS) as (keyof TaskNotesSettings)[];
-		for (const key of settingsKeys) {
-			data[key] = this.settings[key];
+		this.settingsDataSaveRequested = true;
+		if (!this.settingsDataSavePromise) {
+			this.settingsDataSavePromise = this.drainSettingsDataSaves();
 		}
-		await this.saveData(data);
+
+		await this.settingsDataSavePromise;
+	}
+
+	private async drainSettingsDataSaves(): Promise<void> {
+		try {
+			while (this.settingsDataSaveRequested) {
+				this.settingsDataSaveRequested = false;
+				await this.writeSettingsDataOnlyOnce();
+			}
+		} finally {
+			this.settingsDataSavePromise = null;
+			if (this.settingsDataSaveRequested) {
+				await this.saveSettingsDataOnly();
+			}
+		}
+	}
+
+	private async writeSettingsDataOnlyOnce(): Promise<void> {
+		if (this.settingsLoadCompromised) {
+			tasknotesLogger.warn(
+				"[TaskNotes] Skipping settings save because settings data could not be read safely during startup.",
+				{
+					category: "configuration",
+					operation: "skipping-settings-save-because-settings-data-read-safely-startup",
+				}
+			);
+			return;
+		}
+
+		// Load existing plugin data to preserve non-settings data like pomodoroHistory
+		const loadedData = await this.loadData();
+		if (loadedData === null && (await this.pluginDataFileExists())) {
+			this.settingsLoadCompromised = true;
+			tasknotesLogger.warn(
+				"[TaskNotes] Skipping settings save because data.json exists but could not be read.",
+				{
+					category: "configuration",
+					operation: "skipping-settings-save-because-data-json-exists-but-read",
+				}
+			);
+			return;
+		}
+
+		const data = loadedData || {};
+		await this.saveData(buildSettingsDataForSave(data, this.settings));
 	}
 
 	async onExternalSettingsChange(): Promise<void> {
@@ -752,108 +747,53 @@ export default class TaskNotesPlugin extends Plugin {
 	 * Create default .base files in TaskNotes/Views/ directory
 	 * Called from settings UI
 	 */
-	async createDefaultBasesFiles(): Promise<void> {
-		const { created, skipped } = await this.ensureBasesViewFiles();
+	async createDefaultBasesFiles(options: { overwriteExisting?: boolean } = {}): Promise<void> {
+		const { created, updated, skipped } = await this.ensureBasesViewFiles(options);
 
 		if (created.length > 0) {
 			new Notice(
-				`Created ${created.length} default Bases file(s):\n${created.join('\n')}`,
+				`Created ${created.length} default Bases file(s):\n${created.join("\n")}`,
 				8000
 			);
 		}
 
-		if (skipped.length > 0 && created.length === 0) {
+		if (updated.length > 0) {
 			new Notice(
-				`Default Bases files already exist:\n${skipped.join('\n')}`,
+				`Updated ${updated.length} default Bases file(s):\n${updated.join("\n")}`,
 				8000
 			);
 		}
-	}
 
-	private async ensureFolderHierarchy(folderPath: string): Promise<void> {
-		if (!folderPath) {
-			return;
-		}
-
-		const normalized = normalizePath(folderPath);
-		const adapter = this.app.vault.adapter;
-		const segments = normalized.split("/").filter((segment) => segment.length > 0);
-
-		if (segments.length === 0) {
-			return;
-		}
-
-		let currentPath = "";
-		for (const segment of segments) {
-			currentPath = currentPath ? `${currentPath}/${segment}` : segment;
-
-			// eslint-disable-next-line no-await-in-loop
-			if (await adapter.exists(currentPath)) {
-				continue;
-			}
-
-			try {
-				// eslint-disable-next-line no-await-in-loop
-				await this.app.vault.createFolder(currentPath);
-			} catch (error) {
-				// eslint-disable-next-line no-await-in-loop
-				if (!(await adapter.exists(currentPath))) {
-					throw error;
-				}
-			}
+		if (skipped.length > 0 && created.length === 0 && updated.length === 0) {
+			new Notice(`Default Bases files already exist:\n${skipped.join("\n")}`, 8000);
 		}
 	}
 
-	async ensureBasesViewFiles(): Promise<{ created: string[]; skipped: string[] }> {
-		const created: string[] = [];
-		const skipped: string[] = [];
-
-		try {
-			const adapter = this.app.vault.adapter;
-			const commandFileMapping = {
-				...DEFAULT_SETTINGS.commandFileMapping,
-				...(this.settings.commandFileMapping ?? {}),
-			};
-			this.settings.commandFileMapping = commandFileMapping;
-			const entries = Object.entries(commandFileMapping);
-
-			for (const [commandId, rawPath] of entries) {
-				if (!rawPath) {
-					continue;
-				}
-
-				const normalizedPath = normalizePath(rawPath);
-				// eslint-disable-next-line no-await-in-loop
-				if (await adapter.exists(normalizedPath)) {
-					skipped.push(rawPath);
-					continue;
-				}
-
-				// Generate template with user settings
-				const template = generateBasesFileTemplate(commandId, this);
-				if (!template) {
-					skipped.push(rawPath);
-					continue;
-				}
-
-				// Only create folder hierarchy if we're actually creating the file
-				const lastSlashIndex = normalizedPath.lastIndexOf("/");
-				const directory = lastSlashIndex >= 0 ? normalizedPath.substring(0, lastSlashIndex) : "";
-
-				if (directory) {
-					// eslint-disable-next-line no-await-in-loop
-					await this.ensureFolderHierarchy(directory);
-				}
-
-				// eslint-disable-next-line no-await-in-loop
-				await this.app.vault.create(normalizedPath, template);
-				created.push(rawPath);
-			}
-		} catch (error) {
-			console.warn("[TaskNotes][Bases] Failed to ensure Bases command files:", error);
-		}
-
-		return { created, skipped };
+	async ensureBasesViewFiles(
+		options: { overwriteExisting?: boolean } = {}
+	): Promise<{ created: string[]; updated: string[]; skipped: string[] }> {
+		return ensureDefaultBasesViewFiles(
+			{
+				app: this.app,
+				settings: this.settings,
+				generateTemplate: (commandId) => generateBasesFileTemplate(commandId, this),
+				warn: (message, error) => {
+					if (error === undefined) {
+						tasknotesLogger.warn(message, {
+							category: "configuration",
+							operation: "ensure-bases-view-files",
+						});
+					} else {
+						tasknotesLogger.warn(message, {
+							category: "configuration",
+							operation: "ensure-bases-view-files",
+							error: error,
+						});
+					}
+				},
+			},
+			options
+		);
 	}
 
 	/**
@@ -872,7 +812,10 @@ export default class TaskNotesPlugin extends Plugin {
 				const leftLeaf = workspace.getLeftLeaf(false);
 
 				if (!leftLeaf) {
-					console.warn("Could not get left leaf for search pane");
+					tasknotesLogger.warn("Could not get left leaf for search pane", {
+						category: "configuration",
+						operation: "get-left-leaf-search-pane",
+					});
 					return false;
 				}
 
@@ -883,55 +826,52 @@ export default class TaskNotesPlugin extends Plugin {
 					});
 					searchLeaf = leftLeaf;
 				} catch (error) {
-					console.warn("Failed to create search view:", error);
+					tasknotesLogger.warn("Failed to create search view:", {
+						category: "persistence",
+						operation: "create-search-view",
+						error: error,
+					});
 					return false;
 				}
 			}
 
 			if (!searchLeaf) {
-				console.warn("No search leaf available");
+				tasknotesLogger.warn("No search leaf available", {
+					category: "configuration",
+					operation: "no-search-leaf",
+				});
 				return false;
 			}
 
 			await this.revealLeafReady(searchLeaf);
 
-			// Set the search query to "tag:#tagname"
 			const searchQuery = `tag:${tag}`;
-			const searchView = searchLeaf.view as any;
-
-			// Try different methods to set the search query based on Obsidian version
-			if (typeof searchView.setQuery === "function") {
-				// Newer Obsidian versions
-				searchView.setQuery(searchQuery);
-			} else if (typeof searchView.searchComponent?.setValue === "function") {
-				// Alternative method
-				searchView.searchComponent.setValue(searchQuery);
-			} else if (searchView.searchInputEl) {
-				// Fallback: set the input value directly
-				searchView.searchInputEl.value = searchQuery;
-				// Trigger search if possible
-				if (typeof searchView.startSearch === "function") {
-					searchView.startSearch();
-				}
-			} else {
-				console.warn("[TaskNotes] Could not find method to set search query");
+			if (!applySearchQueryToView(searchLeaf.view, searchQuery)) {
+				tasknotesLogger.warn("[TaskNotes] Could not find method to set search query", {
+					category: "stale-data",
+					operation: "find-method-set-search-query",
+				});
 				new Notice("Search pane opened but could not set tag query");
 				return false;
 			}
 
 			return true;
 		} catch (error) {
-			console.error("[TaskNotes] Error opening search pane with tag:", error);
+			tasknotesLogger.error("[TaskNotes] Error opening search pane with tag:", {
+				category: "internal",
+				operation: "opening-search-pane-tag",
+				error: error,
+			});
 			new Notice(`Failed to open search pane for tag: ${tag}`);
 			return false;
 		}
 	}
 
-	getLeafOfType(viewType: string): WorkspaceLeaf | null {
+	getLeafOfType(viewType: string): unknown {
 		return this.workspaceNavigationService.getLeafOfType(viewType);
 	}
 
-	getCalendarLeaf(): WorkspaceLeaf | null {
+	getCalendarLeaf(): unknown {
 		return this.getLeafOfType(MINI_CALENDAR_VIEW_TYPE);
 	}
 
@@ -947,7 +887,7 @@ export default class TaskNotesPlugin extends Plugin {
 			// Check if Daily Notes plugin is enabled
 			if (!appHasDailyNotesPluginLoaded()) {
 				new Notice(
-					"Daily Notes core plugin is not enabled. Please enable it in Settings > Core plugins."
+					"Daily notes core plugin is not enabled. Please enable it in settings > core plugins."
 				);
 				return;
 			}
@@ -957,7 +897,9 @@ export default class TaskNotesPlugin extends Plugin {
 			// before passing to moment() to ensure correct day is used
 			// Fix for issue #1223: Skip conversion if the date is already local (e.g., from getTodayLocal())
 			const localDate = options?.isAlreadyLocal ? date : convertUTCToLocalCalendarDate(date);
-			const moment = (window as Window & { moment: (date: Date) => any }).moment(localDate);
+			const moment = (window as Window & { moment: (date: Date) => DailyNoteMoment }).moment(
+				localDate
+			);
 
 			// Get all daily notes to check if one exists for this date
 			const allDailyNotes = getAllDailyNotes();
@@ -971,7 +913,11 @@ export default class TaskNotesPlugin extends Plugin {
 					noteWasCreated = true;
 				} catch (error) {
 					const errorMessage = error instanceof Error ? error.message : String(error);
-					console.error("Failed to create daily note:", error);
+					tasknotesLogger.error("Failed to create daily note:", {
+						category: "persistence",
+						operation: "create-daily-note",
+						error: error,
+					});
 					new Notice(`Failed to create daily note: ${errorMessage}`);
 					return;
 				}
@@ -991,7 +937,11 @@ export default class TaskNotesPlugin extends Plugin {
 			}
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : String(error);
-			console.error("Failed to navigate to daily note:", error);
+			tasknotesLogger.error("Failed to navigate to daily note:", {
+				category: "persistence",
+				operation: "navigate-daily-note",
+				error: error,
+			});
 			new Notice(`Failed to navigate to daily note: ${errorMessage}`);
 		}
 	}
@@ -1001,7 +951,7 @@ export default class TaskNotesPlugin extends Plugin {
 	 */
 	injectCustomStyles(): void {
 		// Remove existing custom styles
-		const existingStyle = document.getElementById("tasknotes-custom-styles");
+		const existingStyle = activeDocument.getElementById("tasknotes-custom-styles");
 		if (existingStyle) {
 			existingStyle.remove();
 		}
@@ -1011,7 +961,7 @@ export default class TaskNotesPlugin extends Plugin {
 		const priorityStyles = this.priorityManager.getPriorityStyles();
 
 		// Create style element
-		const styleEl = document.createElement("style");
+		const styleEl = activeDocument.createElement("style");
 		styleEl.id = "tasknotes-custom-styles";
 		styleEl.textContent = `
 		${statusStyles}
@@ -1019,7 +969,7 @@ export default class TaskNotesPlugin extends Plugin {
 	`;
 
 		// Inject into document head
-		document.head.appendChild(styleEl);
+		activeDocument.head.appendChild(styleEl);
 	}
 
 	async updateTaskProperty(
@@ -1049,7 +999,11 @@ export default class TaskNotesPlugin extends Plugin {
 
 			return updatedTask;
 		} catch (error) {
-			console.error(`Failed to update task ${property}:`, error);
+			tasknotesLogger.error(`Failed to update task ${property}:`, {
+				category: "validation",
+				operation: "update-task",
+				error: error,
+			});
 			new Notice(`Failed to update task ${property}`);
 			throw error;
 		}
@@ -1060,17 +1014,11 @@ export default class TaskNotesPlugin extends Plugin {
 	 */
 	async toggleRecurringTaskComplete(task: TaskInfo, date?: Date): Promise<TaskInfo> {
 		try {
-			// Let TaskService handle the date logic (defaults to local today, not selectedDate)
-			const updatedTask = await this.taskService.toggleRecurringTaskComplete(task, date);
-
-			// For notification, determine the actual completion date from the task
-			// Use local today if no explicit date provided
-			const targetDate =
-				date ||
-				(() => {
-					const todayLocal = getTodayLocal();
-					return createUTCDateFromLocalCalendarDate(todayLocal);
-				})();
+			const targetDate = await this.taskService.resolveRecurringTaskActionDate(task, date);
+			const updatedTask = await this.taskService.toggleRecurringTaskComplete(
+				task,
+				targetDate
+			);
 
 			const dateStr = formatDateForStorage(targetDate);
 			const wasCompleted = updatedTask.complete_instances?.includes(dateStr);
@@ -1081,7 +1029,11 @@ export default class TaskNotesPlugin extends Plugin {
 			new Notice(`Recurring task ${action} for ${format(displayDate, "MMM d")}`);
 			return updatedTask;
 		} catch (error) {
-			console.error("Failed to toggle recurring task completion:", error);
+			tasknotesLogger.error("Failed to toggle recurring task completion:", {
+				category: "persistence",
+				operation: "toggle-recurring-task-completion",
+				error: error,
+			});
 			new Notice("Failed to update recurring task");
 			throw error;
 		}
@@ -1094,7 +1046,11 @@ export default class TaskNotesPlugin extends Plugin {
 			new Notice(`Task ${action}`);
 			return updatedTask;
 		} catch (error) {
-			console.error("Failed to toggle task archive:", error);
+			tasknotesLogger.error("Failed to toggle task archive:", {
+				category: "persistence",
+				operation: "toggle-task-archive",
+				error: error,
+			});
 			new Notice("Failed to update task archive status");
 			throw error;
 		}
@@ -1107,14 +1063,35 @@ export default class TaskNotesPlugin extends Plugin {
 			new Notice(`Task marked as '${statusConfig?.label || updatedTask.status}'`);
 			return updatedTask;
 		} catch (error) {
-			console.error("Failed to toggle task status:", error);
+			tasknotesLogger.error("Failed to toggle task status:", {
+				category: "persistence",
+				operation: "toggle-task-status",
+				error: error,
+			});
 			new Notice("Failed to update task status");
 			throw error;
 		}
 	}
 
 	openTaskCreationModal(prePopulatedValues?: Partial<TaskInfo>) {
-		new TaskCreationModal(this.app, this, { prePopulatedValues }).open();
+		new TaskCreationModal(this.app, this, {
+			prePopulatedValues: this.applyParentNoteProjectDefault(prePopulatedValues),
+		}).open();
+	}
+
+	private applyParentNoteProjectDefault(
+		prePopulatedValues?: Partial<TaskInfo>
+	): Partial<TaskInfo> | undefined {
+		if (!this.settings.taskCreationDefaults.useParentNoteAsProject) {
+			return prePopulatedValues;
+		}
+
+		const currentFile = this.app.workspace.getActiveFile();
+		const parentNote = currentFile
+			? this.app.fileManager.generateMarkdownLink(currentFile, currentFile.path)
+			: undefined;
+
+		return applyParentNoteProjectDefault(prePopulatedValues, parentNote);
 	}
 
 	/**
@@ -1137,45 +1114,16 @@ export default class TaskNotesPlugin extends Plugin {
 
 		// Read existing frontmatter and body from the file
 		const metadata = this.app.metadataCache.getFileCache(activeFile);
-		const frontmatter: Record<string, any> = metadata?.frontmatter || {};
+		const frontmatter: Record<string, unknown> = metadata?.frontmatter || {};
 		const content = await this.app.vault.read(activeFile);
 
-		// Extract body content (everything after frontmatter)
-		let details = "";
-		const frontmatterMatch = content.match(/^---\n[\s\S]*?\n---\n*/);
-		if (frontmatterMatch) {
-			details = content.slice(frontmatterMatch[0].length).trim();
-		} else {
-			details = content.trim();
-		}
-
-		// Build a TaskInfo object from the note's existing data
-		// Use defaults for required fields that don't exist
-		// Use ?? (nullish coalescing) to properly handle empty string defaults
-		const now = getCurrentTimestamp();
-		const taskInfo: TaskInfo = {
+		const taskInfo = buildCurrentNoteConversionTaskInfo({
 			path: activeFile.path,
-			title: frontmatter.title || activeFile.basename,
-			status: frontmatter.status ?? this.settings.defaultTaskStatus,
-			priority: frontmatter.priority ?? this.settings.defaultTaskPriority,
-			archived: false,
-			due: frontmatter.due || undefined,
-			scheduled: frontmatter.scheduled || undefined,
-			contexts: frontmatter.contexts
-				? (Array.isArray(frontmatter.contexts) ? frontmatter.contexts : [frontmatter.contexts])
-				: undefined,
-			projects: frontmatter.projects
-				? (Array.isArray(frontmatter.projects) ? frontmatter.projects : [frontmatter.projects])
-				: undefined,
-			tags: frontmatter.tags
-				? (Array.isArray(frontmatter.tags) ? frontmatter.tags : [frontmatter.tags])
-				: [],
-			timeEstimate: frontmatter.timeEstimate || undefined,
-			recurrence: frontmatter.recurrence || undefined,
-			dateCreated: frontmatter.dateCreated || now,
-			dateModified: now,
-			details: details,
-		};
+			basename: activeFile.basename,
+			content,
+			frontmatter,
+			settings: this.settings,
+		});
 
 		// Open the task edit modal with the constructed TaskInfo
 		new TaskEditModal(this.app, this, {
@@ -1198,6 +1146,14 @@ export default class TaskNotesPlugin extends Plugin {
 		await this.taskActionCoordinator.openTaskSelectorWithCreate();
 	}
 
+	async openTaskSelectorWithCreateAndStartTracking(): Promise<void> {
+		await this.taskActionCoordinator.openTaskSelectorWithCreateAndStartTracking();
+	}
+
+	async rolloverOverdueScheduledTasks(): Promise<void> {
+		await this.taskActionCoordinator.rolloverOverdueScheduledTasks();
+	}
+
 	/**
 	 * Apply a filter to show subtasks of a project
 	 */
@@ -1213,91 +1169,13 @@ export default class TaskNotesPlugin extends Plugin {
 			// TODO: Re-implement for Bases views if needed
 			new Notice("Project subtask filtering not available");
 		} catch (error) {
-			console.error("Error applying project subtask filter:", error);
+			tasknotesLogger.error("Error applying project subtask filter:", {
+				category: "persistence",
+				operation: "applying-project-subtask-filter",
+				error: error,
+			});
 			new Notice("Failed to apply project filter");
 		}
-	}
-
-	/**
-	 * Legacy method: Add a project filter condition (no longer used)
-	 * Uses the same pattern as search to ensure correct AND/OR logic
-	 */
-	private addProjectCondition(filterBar: any, projectName: string): void {
-		// Remove existing project conditions first
-		this.removeProjectConditions(filterBar);
-
-		// Defensive check: ensure children array exists
-		if (!Array.isArray(filterBar.currentQuery.children)) {
-			filterBar.currentQuery.children = [];
-		}
-
-		// Create condition for wikilink format [[Project Name]]
-		const projectCondition = {
-			type: "condition",
-			id: `project_${this.generateFilterId()}`,
-			property: "projects",
-			operator: "contains",
-			value: `[[${projectName}]]`,
-		};
-
-		// Get existing non-project filters
-		const existingFilters = filterBar.currentQuery.children.filter((child: any) => {
-			return !(
-				child.type === "condition" &&
-				child.property === "projects" &&
-				child.operator === "contains" &&
-				child.id.startsWith("project_")
-			);
-		});
-
-		if (existingFilters.length === 0) {
-			// No existing filters, just add the project condition
-			filterBar.currentQuery.children = [projectCondition];
-		} else {
-			// Create a group containing all existing filters
-			const existingFiltersGroup = {
-				type: "group",
-				id: this.generateFilterId(),
-				conjunction: filterBar.currentQuery.conjunction, // Preserve the current conjunction
-				children: existingFilters,
-			};
-
-			// Replace query children with the project condition AND the existing filters group
-			filterBar.currentQuery.children = [projectCondition, existingFiltersGroup];
-			filterBar.currentQuery.conjunction = "and"; // Connect project with existing filters using AND
-		}
-
-		// Update the filter bar UI and emit changes
-		filterBar.updateFilterBuilder();
-		filterBar.emit("queryChange", filterBar.currentQuery);
-	}
-
-	/**
-	 * Remove existing project filter conditions
-	 */
-	private removeProjectConditions(filterBar: any): void {
-		if (!Array.isArray(filterBar.currentQuery.children)) {
-			filterBar.currentQuery.children = [];
-			return;
-		}
-
-		filterBar.currentQuery.children = filterBar.currentQuery.children.filter((child: any) => {
-			if (child.type === "condition") {
-				return !(
-					child.property === "projects" &&
-					child.operator === "contains" &&
-					child.id.startsWith("project_")
-				);
-			}
-			return true;
-		});
-	}
-
-	/**
-	 * Generate a unique filter ID
-	 */
-	private generateFilterId(): string {
-		return `filter-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 	}
 
 	/**
@@ -1352,29 +1230,40 @@ export default class TaskNotesPlugin extends Plugin {
 	 * Opens a date/time picker modal for the given task date field.
 	 */
 	async openDueDateModal(task: TaskInfo) {
-		this.openTaskDatePicker(task, "due");
+		void this.openTaskDatePicker(task, "due");
 	}
 
 	async openScheduledDateModal(task: TaskInfo) {
-		this.openTaskDatePicker(task, "scheduled");
+		void this.openTaskDatePicker(task, "scheduled");
 	}
 
 	private async openTaskDatePicker(task: TaskInfo, field: "due" | "scheduled") {
 		try {
 			const { DateTimePickerModal } = await import("./modals/DateTimePickerModal");
-			const { getDatePart, getTimePart, combineDateAndTime } = await import("./utils/dateUtils");
+			const { getDatePart, getTimePart, combineDateAndTime } = await import(
+				"./utils/dateUtils"
+			);
 			const currentValue = (field === "due" ? task.due : task.scheduled) || "";
 			const modal = new DateTimePickerModal(this.app, {
 				currentDate: getDatePart(currentValue) || null,
 				currentTime: getTimePart(currentValue) || null,
-				onSelect: async (date, time) => {
-					const value = date && time ? combineDateAndTime(date, time) : date || undefined;
-					await this.taskService.updateProperty(task, field, value);
+				dateRole: field,
+				plugin: this,
+				onSelect: (date, time) => {
+					void (async () => {
+						const value =
+							date && time ? combineDateAndTime(date, time) : date || undefined;
+						await this.taskService.updateProperty(task, field, value);
+					})();
 				},
 			});
 			modal.open();
 		} catch (error) {
-			console.error("Error loading DateTimePickerModal:", error);
+			tasknotesLogger.error("Error loading DateTimePickerModal:", {
+				category: "validation",
+				operation: "loading-datetimepickermodal",
+				error: error,
+			});
 		}
 	}
 
@@ -1384,7 +1273,7 @@ export default class TaskNotesPlugin extends Plugin {
 	async refreshCache(): Promise<void> {
 		try {
 			// Show loading notice
-			const loadingNotice = new Notice("Refreshing TaskNotes cache...", 0);
+			const loadingNotice = new Notice("Refreshing tasknotes cache...", 0);
 
 			// Clear all caches
 			await this.cacheManager.clearAllCaches();
@@ -1394,9 +1283,13 @@ export default class TaskNotesPlugin extends Plugin {
 
 			// Hide loading notice and show success
 			loadingNotice.hide();
-			new Notice("TaskNotes cache refreshed successfully");
+			new Notice("Tasknotes cache refreshed successfully");
 		} catch (error) {
-			console.error("Error refreshing cache:", error);
+			tasknotesLogger.error("Error refreshing cache:", {
+				category: "stale-data",
+				operation: "refreshing-cache",
+				error: error,
+			});
 			new Notice("Failed to refresh cache. Please try again.");
 		}
 	}
@@ -1418,7 +1311,11 @@ export default class TaskNotesPlugin extends Plugin {
 			// Use the instant convert service for immediate conversion without modal
 			await this.instantTaskConvertService.instantConvertTask(editor, cursor.line);
 		} catch (error) {
-			console.error("Error converting task:", error);
+			tasknotesLogger.error("Error converting task:", {
+				category: "validation",
+				operation: "converting-task",
+				error: error,
+			});
 			new Notice("Failed to convert task. Please try again.");
 		}
 	}
@@ -1437,7 +1334,11 @@ export default class TaskNotesPlugin extends Plugin {
 			// Use the instant convert service for batch conversion
 			await this.instantTaskConvertService.batchConvertAllTasks(editor);
 		} catch (error) {
-			console.error("Error batch converting tasks:", error);
+			tasknotesLogger.error("Error batch converting tasks:", {
+				category: "validation",
+				operation: "batch-converting-tasks",
+				error: error,
+			});
 			new Notice("Failed to batch convert tasks. Please try again.");
 		}
 	}
@@ -1456,11 +1357,11 @@ export default class TaskNotesPlugin extends Plugin {
 				if (selectedTask) {
 					// Create link using Obsidian's generateMarkdownLink (respects user's link format settings)
 					const file = this.app.vault.getAbstractFileByPath(selectedTask.path);
-					if (file) {
+					if (file instanceof TFile) {
 						const currentFile = this.app.workspace.getActiveFile();
 						const sourcePath = currentFile?.path || "";
 						const properLink = this.app.fileManager.generateMarkdownLink(
-							file as TFile,
+							file,
 							sourcePath,
 							"",
 							selectedTask.title // Use task title as alias
@@ -1482,7 +1383,11 @@ export default class TaskNotesPlugin extends Plugin {
 				}
 			});
 		} catch (error) {
-			console.error("Error inserting tasknote link:", error);
+			tasknotesLogger.error("Error inserting tasknote link:", {
+				category: "persistence",
+				operation: "inserting-tasknote-link",
+				error: error,
+			});
 			new Notice("Failed to insert tasknote link");
 		}
 	}
@@ -1573,23 +1478,299 @@ export default class TaskNotesPlugin extends Plugin {
 				return;
 			}
 
-			// Check if it's a TaskNote
-			const taskInfo = await this.cacheManager.getTaskInfo(activeFile.path);
-			if (!taskInfo) {
-				new Notice("Current file is not a TaskNote");
+			await this.openQuickActionsForTaskFile(activeFile, "Current file is not a tasknote");
+		} catch (error) {
+			tasknotesLogger.error("Error opening quick actions:", {
+				category: "internal",
+				operation: "opening-quick-actions",
+				error: error,
+			});
+			new Notice("Failed to open quick actions");
+		}
+	}
+
+	async openQuickActionsForTaskUnderCursor(
+		editor: Editor,
+		sourceFile?: TFile | null
+	): Promise<void> {
+		try {
+			const activeFile = sourceFile ?? this.app.workspace.getActiveFile();
+			if (!activeFile) {
+				new Notice("No file is currently open");
 				return;
 			}
 
-			// Open TaskActionPaletteModal with detected task
-			const { TaskActionPaletteModal } = await import("./modals/TaskActionPaletteModal");
-			// Use fresh UTC-anchored "today" for recurring task handling
-			const now = new Date();
-			const today = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-			const modal = new TaskActionPaletteModal(this.app, taskInfo, this, today);
-			modal.open();
+			const detectionService = await this.getTaskLinkDetectionService();
+			const link = this.getTaskLinkAtCursor(editor, detectionService);
+			if (!link) {
+				new Notice("No task link found");
+				return;
+			}
+
+			const detected = await detectionService.detectTaskLink(
+				link.match,
+				activeFile.path,
+				link.type
+			);
+			if (!detected.isValidTaskLink || !detected.taskInfo) {
+				new Notice("No task link found");
+				return;
+			}
+
+			await this.openQuickActionsForTaskInfo(detected.taskInfo);
 		} catch (error) {
-			console.error("Error opening quick actions:", error);
+			tasknotesLogger.error("Error opening quick actions for task under cursor:", {
+				category: "persistence",
+				operation: "opening-quick-actions-task-under-cursor",
+				error: error,
+			});
 			new Notice("Failed to open quick actions");
+		}
+	}
+
+	async openTaskEditModalForCurrentTask(): Promise<void> {
+		const activeFile = this.app.workspace.getActiveFile();
+		if (!activeFile) {
+			new Notice("No file is currently open");
+			return;
+		}
+
+		await this.openTaskEditModalForFile(activeFile, "Current file is not a tasknote");
+	}
+
+	async cycleCurrentTaskStatus(): Promise<void> {
+		try {
+			const taskInfo = await this.getCurrentTaskForCommand();
+			if (!taskInfo) {
+				return;
+			}
+
+			const nextStatus = this.statusManager.getNextStatus(taskInfo.status);
+			await this.updateTaskProperty(taskInfo, "status", nextStatus);
+		} catch (error) {
+			tasknotesLogger.error("Failed to cycle current task status:", {
+				category: "persistence",
+				operation: "cycle-current-task-status",
+				error: error,
+			});
+			new Notice("Failed to cycle task status");
+		}
+	}
+
+	async cycleCurrentTaskPriority(): Promise<void> {
+		try {
+			const taskInfo = await this.getCurrentTaskForCommand();
+			if (!taskInfo) {
+				return;
+			}
+
+			const currentPriority = taskInfo.priority || this.settings.defaultTaskPriority;
+			const nextPriority = this.priorityManager.getNextPriority(currentPriority);
+			await this.updateTaskProperty(taskInfo, "priority", nextPriority);
+		} catch (error) {
+			tasknotesLogger.error("Failed to cycle current task priority:", {
+				category: "persistence",
+				operation: "cycle-current-task-priority",
+				error: error,
+			});
+			new Notice("Failed to cycle task priority");
+		}
+	}
+
+	private async getCurrentTaskForCommand(
+		notTaskNotice = "Current file is not a task"
+	): Promise<TaskInfo | null> {
+		const activeFile = this.app.workspace.getActiveFile();
+		if (!activeFile) {
+			new Notice("No file is currently open");
+			return null;
+		}
+
+		const taskInfo = await this.cacheManager.getTaskInfo(activeFile.path);
+		if (!taskInfo) {
+			new Notice(notTaskNotice);
+			return null;
+		}
+
+		return taskInfo;
+	}
+
+	private async getTaskLinkDetectionService(): Promise<TaskLinkDetectionServiceInstance> {
+		if (!this.taskLinkDetectionService) {
+			const { TaskLinkDetectionService } = await import(
+				"./services/TaskLinkDetectionService"
+			);
+			this.taskLinkDetectionService = new TaskLinkDetectionService(this);
+		}
+
+		return this.taskLinkDetectionService;
+	}
+
+	private getTaskLinkAtCursor(
+		editor: Editor,
+		detectionService: TaskLinkDetectionServiceInstance
+	): TaskLinkMatch | null {
+		const cursor = editor.getCursor();
+		const line = editor.getLine(cursor.line);
+		const links = detectionService.findWikilinks(line);
+
+		return (
+			links.find(
+				(link) =>
+					cursor.ch >= link.start &&
+					cursor.ch <= link.end &&
+					(link.type === "wikilink" || link.type === "markdown")
+			) ?? null
+		);
+	}
+
+	private async openTaskEditModalForFile(file: TFile, notTaskNotice?: string): Promise<void> {
+		try {
+			const taskInfo = await this.cacheManager.getTaskInfo(file.path);
+			if (!taskInfo) {
+				new Notice(
+					notTaskNotice ??
+						this.i18n.translate("modals.taskEdit.notices.fileMissing", {
+							path: file.path,
+						})
+				);
+				return;
+			}
+
+			await this.openTaskEditModal(taskInfo);
+		} catch (error) {
+			tasknotesLogger.error("Error opening task edit modal from file menu:", {
+				category: "persistence",
+				operation: "opening-task-edit-modal-file-menu",
+				error: error,
+			});
+			new Notice(this.i18n.translate("modals.taskEdit.notices.openNoteFailure"));
+		}
+	}
+
+	private async openQuickActionsForTaskFile(
+		file: TFile,
+		notTaskNotice = "Selected file is not a tasknote"
+	): Promise<void> {
+		const taskInfo = await this.cacheManager.getTaskInfo(file.path);
+		if (!taskInfo) {
+			new Notice(notTaskNotice);
+			return;
+		}
+
+		await this.openQuickActionsForTaskInfo(taskInfo);
+	}
+
+	private async openQuickActionsForTaskInfo(taskInfo: TaskInfo): Promise<void> {
+		const { TaskActionPaletteModal } = await import("./modals/TaskActionPaletteModal");
+		// Use fresh UTC-anchored "today" for recurring task handling
+		const now = new Date();
+		const today = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+		const modal = new TaskActionPaletteModal(this.app, taskInfo, this, today);
+		modal.open();
+	}
+
+	async addProjectToCurrentTask(): Promise<void> {
+		try {
+			const activeFile = this.app.workspace.getActiveFile();
+			if (!activeFile) {
+				new Notice("No file is currently open");
+				return;
+			}
+
+			const taskInfo = await this.cacheManager.getTaskInfo(activeFile.path);
+			if (!taskInfo) {
+				new Notice("Current file is not a task");
+				return;
+			}
+
+			const selector = new ProjectSelectModal(this.app, this, (projectFile) => {
+				if (!(projectFile instanceof TFile)) {
+					new Notice(
+						this.i18n.translate(
+							"contextMenus.task.organization.notices.projectSelectFailed"
+						)
+					);
+					return;
+				}
+				void this.addSelectedProjectToTask(taskInfo, projectFile);
+			});
+			selector.open();
+		} catch (error) {
+			tasknotesLogger.error("Failed to add project to current task:", {
+				category: "persistence",
+				operation: "add-project-current-task",
+				error: error,
+			});
+			new Notice(
+				this.i18n.translate("contextMenus.task.organization.notices.addToProjectFailed")
+			);
+		}
+	}
+
+	async addSubtaskToCurrentNote(): Promise<void> {
+		try {
+			const activeFile = this.app.workspace.getActiveFile();
+			if (!activeFile) {
+				new Notice("No file is currently open");
+				return;
+			}
+
+			const allTasks = await this.cacheManager.getAllTasks();
+			const candidates = allTasks.filter((candidate) => candidate.path !== activeFile.path);
+			if (candidates.length === 0) {
+				new Notice(
+					this.i18n.translate("contextMenus.task.organization.notices.noEligibleSubtasks")
+				);
+				return;
+			}
+
+			openTaskSelector(this, candidates, (subtask) => {
+				if (!subtask) return;
+				void this.assignSelectedSubtaskToCurrentNote(activeFile, subtask);
+			});
+		} catch (error) {
+			tasknotesLogger.error("Failed to add subtask to current note:", {
+				category: "persistence",
+				operation: "add-subtask-current-note",
+				error: error,
+			});
+			new Notice(
+				this.i18n.translate("contextMenus.task.organization.notices.subtaskSelectFailed")
+			);
+		}
+	}
+
+	private async addSelectedProjectToTask(task: TaskInfo, projectFile: TFile): Promise<void> {
+		try {
+			await addTaskToProject(this, task, projectFile);
+		} catch (error) {
+			tasknotesLogger.error("Failed to add selected project to task:", {
+				category: "persistence",
+				operation: "add-selected-project-task",
+				error: error,
+			});
+			new Notice(
+				this.i18n.translate("contextMenus.task.organization.notices.addToProjectFailed")
+			);
+		}
+	}
+
+	private async assignSelectedSubtaskToCurrentNote(
+		parentFile: TFile,
+		subtask: TaskInfo
+	): Promise<void> {
+		try {
+			await assignTaskAsSubtask(this, parentFile, subtask);
+		} catch (error) {
+			tasknotesLogger.error("Failed to assign selected subtask to current note:", {
+				category: "persistence",
+				operation: "assign-selected-subtask-current-note",
+				error: error,
+			});
+			new Notice(
+				this.i18n.translate("contextMenus.task.organization.notices.addAsSubtaskFailed")
+			);
 		}
 	}
 
@@ -1627,25 +1808,12 @@ export default class TaskNotesPlugin extends Plugin {
 				insertionPoint,
 			};
 
-			// Prepare pre-populated values
-			const prePopulatedValues: Partial<TaskInfo> = {};
-
-			// Include current note as project if enabled
-			if (this.settings.taskCreationDefaults.useParentNoteAsProject) {
-				const currentFile = this.app.workspace.getActiveFile();
-				if (currentFile) {
-					const parentNote = this.app.fileManager.generateMarkdownLink(
-						currentFile,
-						currentFile.path
-					);
-					prePopulatedValues.projects = [parentNote];
-				}
-			}
+			const prePopulatedValues = this.applyParentNoteProjectDefault();
 
 			// Open task creation modal with callback to insert link
 			// Use modal-inline-creation context for inline folder behavior (Issue #1424)
 			const modal = new TaskCreationModal(this.app, this, {
-				prePopulatedValues: Object.keys(prePopulatedValues).length > 0 ? prePopulatedValues : undefined,
+				prePopulatedValues,
 				onTaskCreated: (task: TaskInfo) => {
 					this.handleInlineTaskCreated(task, insertionContext);
 				},
@@ -1654,7 +1822,11 @@ export default class TaskNotesPlugin extends Plugin {
 
 			modal.open();
 		} catch (error) {
-			console.error("Error creating inline task:", error);
+			tasknotesLogger.error("Error creating inline task:", {
+				category: "persistence",
+				operation: "creating-inline-task",
+				error: error,
+			});
 			new Notice("Failed to create inline task");
 		}
 	}
@@ -1674,7 +1846,7 @@ export default class TaskNotesPlugin extends Plugin {
 
 			// Create link using Obsidian's generateMarkdownLink
 			const file = this.app.vault.getAbstractFileByPath(task.path);
-			if (!file) {
+			if (!(file instanceof TFile)) {
 				new Notice("Failed to create link - file not found");
 				return;
 			}
@@ -1682,7 +1854,7 @@ export default class TaskNotesPlugin extends Plugin {
 			const currentFile = this.app.workspace.getActiveFile();
 			const sourcePath = currentFile?.path || "";
 			const properLink = this.app.fileManager.generateMarkdownLink(
-				file as TFile,
+				file,
 				sourcePath,
 				"",
 				task.title // Use task title as alias
@@ -1700,9 +1872,12 @@ export default class TaskNotesPlugin extends Plugin {
 
 			new Notice(`Inline task "${task.title}" created and linked successfully`);
 		} catch (error) {
-			console.error("Error handling inline task creation:", error);
+			tasknotesLogger.error("Error handling inline task creation:", {
+				category: "persistence",
+				operation: "handling-inline-task-creation",
+				error: error,
+			});
 			new Notice("Failed to insert task link");
 		}
 	}
-
 }

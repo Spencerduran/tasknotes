@@ -1,4 +1,6 @@
 import { PriorityConfig } from "../types";
+import { normalizePriorityConfigValue } from "../core/fieldMapping";
+import { isSupportedColorValue, normalizeThemeColor } from "../utils/themeColors";
 
 /**
  * Service for managing custom task priorities
@@ -6,11 +8,16 @@ import { PriorityConfig } from "../types";
 export class PriorityManager {
 	constructor(private priorities: PriorityConfig[]) {}
 
+	normalizePriorityValue(value: unknown): string {
+		return normalizePriorityConfigValue(value, this.priorities) ?? String(value);
+	}
+
 	/**
 	 * Get priority configuration by value
 	 */
 	getPriorityConfig(value: string): PriorityConfig | undefined {
-		return this.priorities.find((p) => p.value === value);
+		const normalizedValue = this.normalizePriorityValue(value);
+		return this.priorities.find((p) => p.value === normalizedValue);
 	}
 
 	/**
@@ -32,7 +39,8 @@ export class PriorityManager {
 	 */
 	getNextPriority(currentPriority: string): string {
 		const sortedPriorities = this.getPrioritiesByWeightAsc();
-		const currentIndex = sortedPriorities.findIndex((p) => p.value === currentPriority);
+		const normalizedPriority = this.normalizePriorityValue(currentPriority);
+		const currentIndex = sortedPriorities.findIndex((p) => p.value === normalizedPriority);
 
 		if (currentIndex === -1) {
 			// Current priority not found, return first priority
@@ -67,7 +75,7 @@ export class PriorityManager {
 
 		for (const priority of this.priorities) {
 			const cssClass = `--priority-${priority.value.replace(/[^a-zA-Z0-9-]/g, "-")}-color`;
-			cssRules.push(`${cssClass}: ${priority.color};`);
+			cssRules.push(`${cssClass}: ${normalizeThemeColor(priority.color)};`);
 		}
 
 		return `:root { ${cssRules.join(" ")} }`;
@@ -160,8 +168,8 @@ export class PriorityManager {
 				errors.push("Priority labels cannot be empty");
 				break;
 			}
-			if (!priority.color || !priority.color.match(/^#[0-9a-fA-F]{6}$/)) {
-				errors.push("Priority colors must be valid hex colors (#rrggbb)");
+			if (!isSupportedColorValue(priority.color)) {
+				errors.push("Priority colors must be valid CSS colors or Obsidian theme colors");
 				break;
 			}
 			if (typeof priority.weight !== "number" || priority.weight < 0) {

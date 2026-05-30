@@ -8,6 +8,8 @@ import {
 	NLPTriggersConfig,
 	GoogleCalendarExportSettings,
 } from "../types/settings";
+import { DEFAULT_FIELD_MAPPING } from "../core/defaultFieldMapping";
+export { DEFAULT_FIELD_MAPPING } from "../core/defaultFieldMapping";
 
 /**
  * Internal field names for default visible properties.
@@ -22,34 +24,6 @@ export const DEFAULT_INTERNAL_VISIBLE_PROPERTIES: (keyof FieldMapping)[] = [
 	"contexts",
 ];
 
-// Default field mapping maintains backward compatibility
-export const DEFAULT_FIELD_MAPPING: FieldMapping = {
-	title: "title",
-	status: "status",
-	priority: "priority",
-	due: "due",
-	scheduled: "scheduled",
-	contexts: "contexts",
-	projects: "projects",
-	timeEstimate: "timeEstimate",
-	completedDate: "completedDate",
-	dateCreated: "dateCreated",
-	dateModified: "dateModified",
-	recurrence: "recurrence",
-	recurrenceAnchor: "recurrence_anchor",
-	archiveTag: "archived",
-	timeEntries: "timeEntries",
-	completeInstances: "complete_instances",
-	skippedInstances: "skipped_instances",
-	blockedBy: "blockedBy",
-	pomodoros: "pomodoros",
-	icsEventId: "icsEventId",
-	icsEventTag: "ics_event",
-	googleCalendarEventId: "googleCalendarEventId",
-	reminders: "reminders",
-	sortOrder: "tasknotes_manual_order",
-};
-
 // Default status configuration matches current hardcoded behavior
 export const DEFAULT_STATUSES: StatusConfig[] = [
 	{
@@ -58,6 +32,7 @@ export const DEFAULT_STATUSES: StatusConfig[] = [
 		label: "None",
 		color: "#cccccc",
 		isCompleted: false,
+		excludeFromCycle: false,
 		order: 0,
 		autoArchive: false,
 		autoArchiveDelay: 5,
@@ -68,6 +43,7 @@ export const DEFAULT_STATUSES: StatusConfig[] = [
 		label: "Open",
 		color: "#808080",
 		isCompleted: false,
+		excludeFromCycle: false,
 		order: 1,
 		autoArchive: false,
 		autoArchiveDelay: 5,
@@ -78,6 +54,7 @@ export const DEFAULT_STATUSES: StatusConfig[] = [
 		label: "In progress",
 		color: "#0066cc",
 		isCompleted: false,
+		excludeFromCycle: false,
 		order: 2,
 		autoArchive: false,
 		autoArchiveDelay: 5,
@@ -88,6 +65,7 @@ export const DEFAULT_STATUSES: StatusConfig[] = [
 		label: "Done",
 		color: "#00aa00",
 		isCompleted: true,
+		excludeFromCycle: false,
 		order: 3,
 		autoArchive: false,
 		autoArchiveDelay: 5,
@@ -131,10 +109,14 @@ export const DEFAULT_TASK_CREATION_DEFAULTS: TaskCreationDefaults = {
 	defaultTags: "",
 	defaultProjects: "",
 	useParentNoteAsProject: false,
+	useParentHeaderAsProject: false,
+	inheritParentTaskProperties: false,
 	defaultTimeEstimate: 0,
 	defaultRecurrence: "none",
 	defaultDueDate: "none",
+	defaultDueTime: "none",
 	defaultScheduledDate: "today",
+	defaultScheduledTime: "none",
 	bodyTemplate: "",
 	useBodyTemplate: false,
 	defaultReminders: [],
@@ -195,6 +177,10 @@ export const DEFAULT_ICS_INTEGRATION_SETTINGS: ICSIntegrationSettings = {
 	autoExportPath: "tasknotes-calendar.ics",
 	autoExportInterval: 60, // 60 minutes by default
 	useDurationForExport: false, // Preserve existing behavior: use due date as DTEND
+	excludeArchivedFromExport: false, // Preserve existing behavior: include archived tasks
+	excludeCompletedFromExport: false, // Preserve existing behavior: include completed tasks
+	requireDueDateForExport: false, // Preserve existing behavior: include tasks without due dates
+	requireScheduledDateForExport: false, // Preserve existing behavior: include tasks without scheduled dates
 	// Task creation defaults
 	useICSEndAsDue: false, // Preserve existing behavior: don't set due date from ICS events
 };
@@ -213,7 +199,7 @@ export const DEFAULT_GOOGLE_CALENDAR_EXPORT: GoogleCalendarExportSettings = {
 	createAsAllDay: true, // All-day events by default
 	defaultEventDuration: 60, // 1 hour if timed events
 	includeObsidianLink: true, // Include link back to Obsidian
-	defaultReminderMinutes: null, // No reminder by default (user opts in)
+	defaultReminderMinutes: null, // No reminder override by default (user opts in)
 };
 
 export const DEFAULT_PROJECT_AUTOSUGGEST: ProjectAutosuggestSettings = {
@@ -264,6 +250,7 @@ export const DEFAULT_SETTINGS: TaskNotesSettings = {
 	taskTag: "task",
 	taskIdentificationMethod: "tag", // Default to tag-based identification
 	hideIdentifyingTagsInCards: false, // Default to showing all tags (backward compatibility)
+	hideIdentifyingTagsMode: "all", // Default to existing exact + hierarchical hiding behavior
 	taskPropertyName: "",
 	taskPropertyValue: "",
 	excludedFolders: "", // Default to no excluded folders
@@ -273,9 +260,10 @@ export const DEFAULT_SETTINGS: TaskNotesSettings = {
 	// Task filename defaults
 	taskFilenameFormat: "zettel", // Keep existing behavior as default
 	storeTitleInFilename: true,
-	customFilenameTemplate: "{title}", // Simple title template
+	customFilenameTemplate: "{{title}}", // Simple title template
 	// Task creation defaults
 	taskCreationDefaults: DEFAULT_TASK_CREATION_DEFAULTS,
+	openTaskAfterCreation: "none",
 	// Calendar view defaults
 	calendarViewSettings: DEFAULT_CALENDAR_VIEW_SETTINGS,
 	// Pomodoro defaults
@@ -290,11 +278,14 @@ export const DEFAULT_SETTINGS: TaskNotesSettings = {
 	pomodoroSoundVolume: 50,
 	pomodoroStorageLocation: "plugin",
 	pomodoroMobileSidebar: "tab",
+	showPomodoroInStatusBar: true,
 	// Editor defaults
 	enableTaskLinkOverlay: true,
 	disableOverlayOnAlias: false,
 	enableInstantTaskConvert: true,
 	useDefaultsOnInstantConvert: true,
+	preserveCheckboxOnConvert: false,
+	taskModalTabMovesFocus: true,
 	enableNaturalLanguageInput: true,
 	nlpDefaultToScheduled: true,
 	nlpLanguage: "en", // Default to English
@@ -334,8 +325,10 @@ export const DEFAULT_SETTINGS: TaskNotesSettings = {
 	relationshipsPosition: "bottom",
 	// Task card in note defaults
 	showTaskCardInNote: true,
+	showCompletedTaskStrikethrough: true,
 	// Task card expandable subtasks defaults
 	showExpandableSubtasks: true,
+	expandSubtasksByDefault: false,
 	// Subtask chevron position default
 	subtaskChevronPosition: "right",
 	// Filter toolbar layout defaults
@@ -349,6 +342,8 @@ export const DEFAULT_SETTINGS: TaskNotesSettings = {
 	// Notification defaults
 	enableNotifications: true,
 	notificationType: "system",
+	notificationSoundEnabled: false,
+	notificationSoundVolume: 50,
 	// HTTP API defaults
 	enableAPI: false,
 	apiPort: 8080,
@@ -382,12 +377,13 @@ export const DEFAULT_SETTINGS: TaskNotesSettings = {
 	autoCreateDefaultBasesFiles: true, // Auto-create missing default Base files on startup
 	// Command-to-file mappings for view commands (v4)
 	commandFileMapping: {
-		'open-calendar-view': 'TaskNotes/Views/mini-calendar-default.base',
-		'open-kanban-view': 'TaskNotes/Views/kanban-default.base',
-		'open-tasks-view': 'TaskNotes/Views/tasks-default.base',
-		'open-advanced-calendar-view': 'TaskNotes/Views/calendar-default.base',
-		'open-agenda-view': 'TaskNotes/Views/agenda-default.base',
-		'relationships': 'TaskNotes/Views/relationships.base',
+		"open-calendar-view": "TaskNotes/Views/mini-calendar-default.base",
+		"open-kanban-view": "TaskNotes/Views/kanban-default.base",
+		"open-tasks-view": "TaskNotes/Views/tasks-default.base",
+		"open-advanced-calendar-view": "TaskNotes/Views/calendar-default.base",
+		"open-agenda-view": "TaskNotes/Views/agenda-default.base",
+		"pomodoro-stats-base": "TaskNotes/Views/pomodoro-stats.base",
+		relationships: "TaskNotes/Views/relationships.base",
 	},
 	// Recurring task behavior defaults
 	maintainDueDateOffsetInRecurring: false,
@@ -401,6 +397,7 @@ export const DEFAULT_SETTINGS: TaskNotesSettings = {
 	microsoftOAuthClientSecret: "",
 	enableGoogleCalendar: false,
 	enableMicrosoftCalendar: false,
+	disableCalendarOnMobile: false,
 	// Google Calendar selection (empty = show all calendars)
 	enabledGoogleCalendars: [],
 	// Google Calendar sync tokens (for incremental sync)

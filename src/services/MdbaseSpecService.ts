@@ -1,10 +1,24 @@
-/* eslint-disable no-console */
+import { normalizePath } from "obsidian";
+import YAML from "yaml";
+
 import TaskNotesPlugin from "../main";
+import { FieldMapping } from "../types";
 import { UserMappedField } from "../types/settings";
+import { createTaskNotesLogger } from "../utils/tasknotesLogger";
+
+const tasknotesLogger = createTaskNotesLogger({ tag: "Services/MdbaseSpecService" });
+
+const DEFAULT_TYPES_FOLDER = "_types";
+
+type MdbaseYamlConfig = {
+	settings?: {
+		types_folder?: unknown;
+	};
+};
 
 /**
  * Service that generates mdbase-spec v0.2.0 type definition files
- * (mdbase.yaml and _types/task.md) at the vault root.
+ * (mdbase.yaml at the vault root and task.md in the configured types folder).
  *
  * Files are regenerated when settings change while the feature is enabled.
  * Files are NOT deleted when the feature is disabled.
@@ -27,32 +41,98 @@ export class MdbaseSpecService {
 	}
 
 	/**
-	 * Generate both mdbase.yaml and _types/task.md at the vault root.
+	 * Generate both mdbase.yaml and the task type definition.
 	 */
 	async generate(): Promise<void> {
 		try {
 			const vault = this.plugin.app.vault;
+			const typesFolder = await this.getTypesFolder();
+			const taskTypePath = `${typesFolder}/task.md`;
 
-			// Ensure _types folder exists
-			const typesFolderExists = await vault.adapter.exists("_types");
-			if (!typesFolderExists) {
-				await vault.createFolder("_types");
-			}
+			await this.ensureFolderPath(typesFolder);
 
 			const taskTypeDef = this.buildTaskTypeDef();
-			await this.writeFile("_types/task.md", taskTypeDef);
+			await this.writeFile(taskTypePath, taskTypeDef);
 
 			// Only create mdbase.yaml if it doesn't already exist so that
 			// user customisations (extra excludes, description, etc.) are preserved.
 			const mdbaseExists = await vault.adapter.exists("mdbase.yaml");
 			if (!mdbaseExists) {
-				const mdbaseYaml = this.buildMdbaseYaml();
+				const mdbaseYaml = this.buildMdbaseYaml(typesFolder);
 				await this.writeFile("mdbase.yaml", mdbaseYaml);
 			}
 
-			console.debug("[TaskNotes][mdbase-spec] Generated mdbase.yaml and _types/task.md");
+			tasknotesLogger.debug(
+				`[TaskNotes][mdbase-spec] Generated mdbase.yaml and ${taskTypePath}`,
+				{ category: "configuration", operation: "generated-mdbase-yaml-and" }
+			);
 		} catch (error) {
-			console.error("[TaskNotes][mdbase-spec] Failed to generate files:", error);
+			tasknotesLogger.error("[TaskNotes][mdbase-spec] Failed to generate files:", {
+				category: "configuration",
+				operation: "generate-files",
+				error: error,
+			});
+		}
+	}
+
+	private async getTypesFolder(): Promise<string> {
+		const vault = this.plugin.app.vault;
+		const mdbaseExists = await vault.adapter.exists("mdbase.yaml");
+		if (!mdbaseExists) {
+			return DEFAULT_TYPES_FOLDER;
+		}
+
+		try {
+			const content = await vault.adapter.read("mdbase.yaml");
+			const parsed = YAML.parse(content) as MdbaseYamlConfig | null;
+			return (
+				this.normalizeTypesFolder(parsed?.settings?.types_folder) ?? DEFAULT_TYPES_FOLDER
+			);
+		} catch (error) {
+			tasknotesLogger.warn("[TaskNotes][mdbase-spec] Failed to read mdbase.yaml:", {
+				category: "configuration",
+				operation: "read-mdbase-yaml",
+				error: error,
+			});
+			return DEFAULT_TYPES_FOLDER;
+		}
+	}
+
+	private normalizeTypesFolder(value: unknown): string | null {
+		if (typeof value !== "string") {
+			return null;
+		}
+
+		const trimmed = value.trim();
+		if (!trimmed || trimmed.startsWith("/") || trimmed === "." || trimmed === "..") {
+			return null;
+		}
+
+		const normalized = normalizePath(trimmed);
+		if (
+			!normalized ||
+			normalized === "." ||
+			normalized === ".." ||
+			normalized.startsWith("../") ||
+			normalized.includes("/../")
+		) {
+			return null;
+		}
+
+		return normalized;
+	}
+
+	private async ensureFolderPath(folderPath: string): Promise<void> {
+		const vault = this.plugin.app.vault;
+		const parts = folderPath.split("/").filter(Boolean);
+		let currentPath = "";
+
+		for (const part of parts) {
+			currentPath = currentPath ? `${currentPath}/${part}` : part;
+			const folderExists = await vault.adapter.exists(currentPath);
+			if (!folderExists) {
+				await vault.createFolder(currentPath);
+			}
 		}
 	}
 
@@ -73,16 +153,19 @@ export class MdbaseSpecService {
 	/**
 	 * Build the mdbase.yaml content.
 	 */
-	buildMdbaseYaml(): string {
+	buildMdbaseYaml(typesFolder = DEFAULT_TYPES_FOLDER): string {
+		const normalizedTypesFolder =
+			this.normalizeTypesFolder(typesFolder) ?? DEFAULT_TYPES_FOLDER;
+
 		return [
 			'spec_version: "0.2.0"',
 			'name: "TaskNotes"',
 			'description: "Task collection managed by TaskNotes for Obsidian"',
 			"settings:",
-			'  types_folder: "_types"',
+			`  types_folder: ${yamlQuote(normalizedTypesFolder)}`,
 			"  default_strict: false",
 			"  exclude:",
-			'    - "_types"',
+			`    - ${yamlQuote(normalizedTypesFolder)}`,
 			"",
 		].join("\n");
 	}
@@ -230,6 +313,12 @@ export class MdbaseSpecService {
 			items: { type: "string" },
 		});
 		this.addRoleField(lines, "googleCalendarEventId", { type: "string" });
+		this.addRoleField(lines, "googleCalendarExceptionEventId", { type: "string" });
+		this.addRoleField(lines, "googleCalendarExceptionOriginalScheduled", { type: "date" });
+		this.addRoleField(lines, "googleCalendarMovedOriginalDates", {
+			type: "list",
+			items: { type: "date" },
+		});
 
 		// User-defined fields
 		if (settings.userFields && settings.userFields.length > 0) {
@@ -246,7 +335,9 @@ export class MdbaseSpecService {
 		lines.push("[TaskNotes](https://github.com/callumalpass/tasknotes), an Obsidian plugin");
 		lines.push("for note-based task management.");
 		lines.push("");
-		lines.push("It conforms to [mdbase-spec](https://github.com/callumalpass/mdbase-spec) v0.2.0,");
+		lines.push(
+			"It conforms to [mdbase-spec](https://github.com/callumalpass/mdbase-spec) v0.2.0,"
+		);
 		lines.push("a specification for typed markdown collections.");
 		lines.push("");
 		lines.push("TaskNotes also adds a non-standard `tn_role` field annotation on schema");
@@ -255,7 +346,9 @@ export class MdbaseSpecService {
 		lines.push("The status field also includes `tn_completed_values`, listing");
 		lines.push("which status values count as completed.");
 		lines.push("");
-		lines.push("This file is automatically generated from TaskNotes settings and should not be");
+		lines.push(
+			"This file is automatically generated from TaskNotes settings and should not be"
+		);
 		lines.push("edited manually. Changes to TaskNotes settings (statuses, priorities, field");
 		lines.push("mappings, user fields) will cause this file to be regenerated.");
 		lines.push("");
@@ -279,11 +372,11 @@ export class MdbaseSpecService {
 	 */
 	private addRoleField(
 		lines: string[],
-		internalName: string,
+		internalName: keyof FieldMapping,
 		def: FieldDef,
-		indent = 2,
+		indent = 2
 	): void {
-		const fieldName = this.plugin.fieldMapper.toUserField(internalName as any);
+		const fieldName = this.plugin.fieldMapper.toUserField(internalName);
 		this.addField(lines, fieldName, { ...def, tn_role: internalName }, indent);
 	}
 
@@ -403,7 +496,9 @@ export class MdbaseSpecService {
 	private buildPathPattern(): string {
 		const folderTemplate = this.toMdbaseTemplate(this.plugin.settings.tasksFolder || "");
 		const filenameTemplate = this.getFilenameTemplate();
-		const filenamePatternRaw = this.toMdbaseTemplate(filenameTemplate) || `{${this.plugin.fieldMapper.toUserField("title")}}`;
+		const filenamePatternRaw =
+			this.toMdbaseTemplate(filenameTemplate) ||
+			`{${this.plugin.fieldMapper.toUserField("title")}}`;
 		const filenamePattern = filenamePatternRaw.endsWith(".md")
 			? filenamePatternRaw
 			: `${filenamePatternRaw}.md`;
@@ -423,6 +518,8 @@ export class MdbaseSpecService {
 		switch (settings.taskFilenameFormat) {
 			case "timestamp":
 				return "{{timestamp}}";
+			case "uuid":
+				return "{{uuid}}";
 			case "custom":
 				return settings.customFilenameTemplate?.trim() || "{{title}}";
 			case "zettel":

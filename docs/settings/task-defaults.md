@@ -9,7 +9,7 @@ This page documents folder management, filename templates, archive settings, and
 
 You can specify a **Default Tasks Folder** where new tasks will be created. You can also configure the **Task Tag** that identifies notes as TaskNotes, and you can specify a list of **Excluded Folders** that will be ignored by the plugin.
 
-Filename generation settings are configured in the **Task Properties** tab within the Title property card. You can choose from title-based, timestamp-based, Zettelkasten-style patterns, or create a custom filename template.
+Filename generation settings are configured in the **Task Properties** tab within the Title property card. You can choose from title-based, timestamp-based, Zettelkasten-style patterns, or create a custom filename template. These filename settings also apply to inline task conversion and instant-created task notes.
 These settings define folder paths and filename behavior for new tasks, which affects long-term vault structure.
 
 ### Folder Template Variables
@@ -24,6 +24,8 @@ The **Default Tasks Folder** setting supports dynamic folder creation using temp
 - `{{contexts}}` - All contexts from the task's contexts array, joined by `/`
 - `{{project}}` - First project from the task's projects array  
 - `{{projects}}` - All projects from the task's projects array, joined by `/`
+- `{{projectFilePath}}` - Full path of the first project, without `.md`
+- `{{projectFilePaths}}` - Full paths of all projects, without `.md`, joined by `/`
 - `{{priority}}` - Task priority (e.g., "high", "medium", "low")
 - `{{status}}` - Task status (e.g., "todo", "in-progress", "done")
 - `{{title}}` - Task title (sanitized for folder names)
@@ -85,6 +87,7 @@ Time variables are commonly used for filename/path uniqueness in high-volume cap
 - `{{utcOffsetShort}}` - Short UTC offset (e.g., "+1000")
 - `{{utcZ}}` - UTC Z indicator (always "Z")
 - `{{zettel}}` - Zettelkasten ID (e.g., "250815abc")
+- `{{uuid}}` - UUID v4 (e.g., "550e8400-e29b-41d4-a716-446655440000")
 - `{{nano}}` - Nano ID with timestamp and random string
 Advanced variables increase uniqueness and entropy, but may reduce path readability.
 
@@ -92,10 +95,11 @@ Advanced variables increase uniqueness and entropy, but may reduce path readabil
 
 - **Variable Processing**: Variables are processed when the task is created, using the actual task properties
 - **Missing Values**: If a task doesn't have a value for a variable (e.g., no context assigned), the variable is replaced with an empty string
-- **Multiple Values**: For arrays like contexts and projects, only the first value is used
+- **Multiple Values**: Singular variables like `{{context}}` and `{{project}}` use the first value. Plural variables like `{{contexts}}` and `{{projects}}` join all values with `/`
 - **Title Sanitization**: The `{{title}}` variable automatically removes invalid folder characters (`<>:"/\|?*`) and replaces them with underscores
 - **Folder Creation**: Folders are automatically created if they don't exist
-- **Inline Tasks**: Template variables also work for the inline task conversion folder setting
+- **Inline Tasks**: Template variables also work for the inline-created task folder setting. Leave that setting empty to use the default tasks folder.
+- **Relative Paths**: `.` and `..` path segments are normalized after variables are expanded, so `{{currentNotePath}}/../Tasks` can target a sibling folder.
 When templates contain nested variables, create a small test set first to validate the resulting paths.
 
 #### Advanced Usage
@@ -145,6 +149,9 @@ Short deterministic filename patterns improve link stability, scripting, and man
 - `{{scheduledDate}}` - Task scheduled date (YYYY-MM-DD format)
 - `{{context}}` - First context from the task's contexts array
 - `{{contexts}}` - All contexts joined by `/`
+- `{{project}}` - First project from the task's projects array
+- `{{projects}}` - All projects joined by `/`
+- `{{projectId}}` - First project abbreviated to four alphanumeric uppercase characters (e.g., "TASK")
 - `{{tags}}` - Task tags (comma-separated)
 - `{{hashtags}}` - Task tags as space-separated hashtags (e.g., "#work #urgent")
 - `{{timeEstimate}}` - Time estimate in minutes
@@ -199,6 +206,7 @@ Date/time components provide uniqueness without relying only on title text.
 - `{{utcOffsetShort}}` - Short UTC offset (e.g., "+1000")
 - `{{utcZ}}` - UTC Z indicator (always "Z")
 - `{{zettel}}` - Zettelkasten ID (e.g., "250815abc")
+- `{{uuid}}` - UUID v4 (e.g., "550e8400-e29b-41d4-a716-446655440000")
 - `{{nano}}` - Nano ID with timestamp and random string
 
 ### Filename Template Examples
@@ -241,6 +249,7 @@ For ICS event notes, additional variables are available:
 - **Unified Syntax**: Both filename and body templates now use double braces `{{variable}}`. Single braces `{variable}` are supported for backwards compatibility but deprecated.
 - **Sanitization**: All variables are automatically sanitized to be safe for filenames (invalid characters removed)
 - **Empty Values**: If a property doesn't have a value, the variable is replaced with an empty string
+- **Multiple Values**: Singular variables like `{{context}}` and `{{project}}` use the first value. Plural variables like `{{contexts}}` and `{{projects}}` join all values with `/`, then the final filename is sanitized
 - **Character Limits**: Filenames are limited to 255 characters on most systems
 
 ### Store Title in Filename
@@ -293,7 +302,7 @@ Body templates now support the same variables as filename templates. All variabl
 - All date/time variables (`{{year}}`, `{{month}}`, `{{timestamp}}`, etc.)
 - All title variations (`{{titleKebab}}`, `{{titleSnake}}`, etc.)
 - Task property variations (`{{priorityShort}}`, `{{statusShort}}`)
-- Unique identifiers (`{{zettel}}`, `{{nano}}`)
+- Unique identifiers (`{{zettel}}`, `{{uuid}}`, `{{nano}}`)
 - Advanced variables (`{{unix}}`, `{{unixMs}}`, etc.)
 
 ### Body-Specific Variables

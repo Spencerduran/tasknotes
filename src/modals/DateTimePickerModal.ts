@@ -1,100 +1,338 @@
-import { App, Modal, Setting } from "obsidian";
+import { App, Modal, Notice, setIcon } from "obsidian";
+import type TaskNotesPlugin from "../main";
+import {
+	NaturalLanguageParser,
+	type ParsedTaskData,
+} from "../services/NaturalLanguageParser";
+import { attachDateInputBehavior } from "../ui/dateInputBehavior";
 
 export interface DateTimePickerOptions {
 	currentDate?: string | null;
 	currentTime?: string | null;
 	title?: string;
+	dateRole?: "due" | "scheduled";
+	plugin?: TaskNotesPlugin;
+	naturalLanguageParser?: NaturalLanguageDateParser;
 	onSelect: (date: string | null, time: string | null) => void;
 }
 
+export interface NaturalLanguageDateParser {
+	parseInput(input: string): ParsedTaskData;
+}
+
+export interface ParsedDateTimeSelection {
+	date: string;
+	time: string | null;
+}
+
+function pad(value: number): string {
+	return String(value).padStart(2, "0");
+}
+
+export function formatCalendarDate(year: number, monthIndex: number, day: number): string {
+	return `${year}-${pad(monthIndex + 1)}-${pad(day)}`;
+}
+
+export function getParsedDateTimeSelection(
+	parsed: Pick<ParsedTaskData, "dueDate" | "dueTime" | "scheduledDate" | "scheduledTime">,
+	dateRole?: "due" | "scheduled"
+): ParsedDateTimeSelection | null {
+	let primaryDate = parsed.scheduledDate || parsed.dueDate;
+	let primaryTime = parsed.scheduledDate ? parsed.scheduledTime : parsed.dueTime;
+
+	if (dateRole === "due") {
+		primaryDate = parsed.dueDate;
+		primaryTime = parsed.dueTime;
+	} else if (dateRole === "scheduled") {
+		primaryDate = parsed.scheduledDate;
+		primaryTime = parsed.scheduledTime;
+	}
+
+	if (primaryDate) {
+		return { date: primaryDate, time: primaryTime || null };
+	}
+
+	const fallbackDate = dateRole === "due" ? parsed.scheduledDate : parsed.dueDate;
+	const fallbackTime = dateRole === "due" ? parsed.scheduledTime : parsed.dueTime;
+
+	return fallbackDate ? { date: fallbackDate, time: fallbackTime || null } : null;
+}
+
+export function parseNaturalLanguageDateTime(
+	input: string,
+	parser: NaturalLanguageDateParser,
+	dateRole?: "due" | "scheduled"
+): ParsedDateTimeSelection | null {
+	const trimmed = input.trim();
+	if (!trimmed) return null;
+	return getParsedDateTimeSelection(parser.parseInput(trimmed), dateRole);
+}
+
+function addDays(date: Date, days: number): Date {
+	const result = new Date(date);
+	result.setDate(result.getDate() + days);
+	return result;
+}
+
+function nextMonday(from: Date): Date {
+	const result = new Date(from);
+	const daysUntilMonday = ((1 - result.getDay() + 7) % 7) || 7;
+	result.setDate(result.getDate() + daysUntilMonday);
+	return result;
+}
+
 /**
- * Simple modal for picking date and time using native Obsidian components
+ * Calendar-first modal for selecting a task date and optional time.
  */
 export class DateTimePickerModal extends Modal {
-	private options: DateTimePickerOptions;
-	private dateInput: HTMLInputElement;
-	private timeInput: HTMLInputElement;
+	private readonly options: DateTimePickerOptions;
+	private selectedDate: string | null;
+	private naturalLanguageInput: HTMLInputElement | null = null;
+	private dateInput: HTMLInputElement | null = null;
+	private timeInput: HTMLInputElement | null = null;
+	private selectButtonEl: HTMLButtonElement | null = null;
+	private detachDateInputBehavior: (() => void) | null = null;
 
 	constructor(app: App, options: DateTimePickerOptions) {
 		super(app);
 		this.options = options;
+		this.selectedDate = options.currentDate ?? null;
 	}
 
 	onOpen(): void {
 		const { contentEl } = this;
 		contentEl.empty();
-		contentEl.addClass("date-time-picker-modal");
+		contentEl.addClass("tasknotes-plugin", "date-time-picker-modal");
 
-		// Title
 		if (this.options.title) {
-			contentEl.createEl("h3", { text: this.options.title });
+			contentEl.createEl("h3", {
+				text: this.options.title,
+				cls: "date-time-picker-modal__title",
+			});
 		}
 
-		// Date input
-		new Setting(contentEl)
-			.setName("Date")
-			.addText((text) => {
-				this.dateInput = text.inputEl;
-				this.dateInput.type = "date";
-				if (this.options.currentDate) {
-					this.dateInput.value = this.options.currentDate;
-				}
-			});
+		this.renderQuickActions(contentEl);
+		this.renderNaturalLanguageInput(contentEl);
+		this.renderDateInput(contentEl);
+		this.renderTimeInput(contentEl);
+		this.renderActions(contentEl);
+		this.updateSelectButtonState();
 
-		// Time input (optional)
-		new Setting(contentEl)
-			.setName("Time (optional)")
-			.addText((text) => {
-				this.timeInput = text.inputEl;
-				this.timeInput.type = "time";
-				if (this.options.currentTime) {
-					this.timeInput.value = this.options.currentTime;
-				}
-			});
-
-		// Buttons
-		new Setting(contentEl)
-			.addButton((btn) =>
-				btn
-					.setButtonText("Cancel")
-					.onClick(() => {
-						this.close();
-					})
-			)
-			.addButton((btn) =>
-				btn
-					.setButtonText("Select")
-					.setCta()
-					.onClick(() => {
-						const date = this.dateInput.value || null;
-						const time = this.timeInput.value || null;
-						this.options.onSelect(date, time);
-						this.close();
-					})
-			);
-
-		// Focus date input
-		setTimeout(() => {
-			this.dateInput.focus();
+		window.setTimeout(() => {
+			this.dateInput?.focus();
 		}, 100);
-
-		// Handle Enter key
-		const handleEnter = (e: KeyboardEvent) => {
-			if (e.key === "Enter") {
-				e.preventDefault();
-				const date = this.dateInput.value || null;
-				const time = this.timeInput.value || null;
-				this.options.onSelect(date, time);
-				this.close();
-			}
-		};
-
-		this.dateInput.addEventListener("keydown", handleEnter);
-		this.timeInput.addEventListener("keydown", handleEnter);
 	}
 
 	onClose(): void {
-		const { contentEl } = this;
-		contentEl.empty();
+		this.detachDateInputBehavior?.();
+		this.detachDateInputBehavior = null;
+		this.contentEl.empty();
+	}
+
+	private renderQuickActions(container: HTMLElement): void {
+		const today = new Date();
+		const quickActions = [
+			{ label: "Today", date: today },
+			{ label: "Tomorrow", date: addDays(today, 1) },
+			{ label: "Next week", date: nextMonday(today) },
+		];
+
+		const row = container.createDiv({ cls: "date-time-picker-modal__quick-actions" });
+		for (const action of quickActions) {
+			const button = row.createEl("button", {
+				text: action.label,
+				cls: "date-time-picker-modal__quick-button",
+				attr: { type: "button" },
+			});
+			button.addEventListener("click", () => {
+				this.selectDate(
+					formatCalendarDate(action.date.getFullYear(), action.date.getMonth(), action.date.getDate())
+				);
+			});
+		}
+	}
+
+	private renderNaturalLanguageInput(container: HTMLElement): void {
+		if (!this.canUseNaturalLanguageInput()) return;
+
+		const row = container.createDiv({ cls: "date-time-picker-modal__nlp-row" });
+		this.naturalLanguageInput = row.createEl("input", {
+			cls: "date-time-picker-modal__nlp-input",
+			attr: {
+				type: "text",
+				placeholder: "Tomorrow at 3pm",
+				"aria-label": "Natural language date",
+			},
+		});
+		this.naturalLanguageInput.addEventListener("keydown", (event) => {
+			if (event.key !== "Enter") return;
+			event.preventDefault();
+			this.applyNaturalLanguageInput();
+		});
+
+		const applyButton = row.createEl("button", {
+			cls: "clickable-icon date-time-picker-modal__nlp-button",
+			attr: {
+				type: "button",
+				"aria-label": "Apply natural language date",
+				title: "Apply natural language date",
+			},
+		});
+		setIcon(applyButton, "wand");
+		applyButton.addEventListener("click", () => this.applyNaturalLanguageInput());
+	}
+
+	private renderDateInput(container: HTMLElement): void {
+		const field = container.createDiv({ cls: "date-time-picker-modal__date-field" });
+		field.createEl("label", {
+			text: "Date",
+			cls: "date-time-picker-modal__field-label",
+			attr: { for: "tasknotes-date-time-picker-date" },
+		});
+
+		const control = field.createDiv({ cls: "date-time-picker-modal__native-date-control" });
+		this.dateInput = control.createEl("input", {
+			cls: "date-time-picker-modal__date-input",
+			attr: {
+				id: "tasknotes-date-time-picker-date",
+				type: "date",
+				value: this.selectedDate ?? "",
+				"aria-label": "Date",
+			},
+		});
+		const updateDateFromInput = () => {
+			this.updateSelectedDate(this.dateInput?.value || null);
+		};
+		this.dateInput.addEventListener("input", updateDateFromInput);
+		this.dateInput.addEventListener("change", updateDateFromInput);
+		this.detachDateInputBehavior = attachDateInputBehavior(this.dateInput, {
+			onCommit: (value) => this.updateSelectedDate(value),
+		});
+		this.dateInput.addEventListener("keydown", (event) => {
+			if (event.key === "Enter" && this.dateInput?.value) {
+				event.preventDefault();
+				this.updateSelectedDate(this.dateInput.value);
+				this.confirmSelectedDate();
+			}
+		});
+
+		const pickerButton = control.createEl("button", {
+			cls: "clickable-icon date-time-picker-modal__native-date-button",
+			attr: {
+				type: "button",
+				"aria-label": "Open native date picker",
+				title: "Open native date picker",
+			},
+		});
+		setIcon(pickerButton, "calendar-days");
+		pickerButton.addEventListener("click", () => {
+			this.dateInput?.showPicker?.();
+			this.dateInput?.focus();
+		});
+	}
+
+	private renderTimeInput(container: HTMLElement): void {
+		const field = container.createDiv({ cls: "date-time-picker-modal__time-field" });
+		field.createEl("label", {
+			text: "Time (optional)",
+			cls: "date-time-picker-modal__field-label",
+			attr: { for: "tasknotes-date-time-picker-time" },
+		});
+
+		this.timeInput = field.createEl("input", {
+			cls: "date-time-picker-modal__time-input",
+			attr: {
+				id: "tasknotes-date-time-picker-time",
+				type: "time",
+				value: this.options.currentTime ?? "",
+			},
+		});
+		this.timeInput.addEventListener("keydown", (event) => {
+			if (event.key === "Enter" && this.selectedDate) {
+				event.preventDefault();
+				this.confirmSelectedDate();
+			}
+		});
+	}
+
+	private renderActions(container: HTMLElement): void {
+		const actions = container.createDiv({ cls: "date-time-picker-modal__actions" });
+
+		if (this.options.currentDate) {
+			const clearButton = actions.createEl("button", {
+				text: "Clear date",
+				cls: "date-time-picker-modal__action-button",
+				attr: { type: "button" },
+			});
+			clearButton.addEventListener("click", () => {
+				this.options.onSelect(null, null);
+				this.close();
+			});
+		}
+
+		const cancelButton = actions.createEl("button", {
+			text: "Cancel",
+			cls: "date-time-picker-modal__action-button",
+			attr: { type: "button" },
+		});
+		cancelButton.addEventListener("click", () => this.close());
+
+		this.selectButtonEl = actions.createEl("button", {
+			text: "Select",
+			cls: "mod-cta date-time-picker-modal__action-button",
+			attr: { type: "button" },
+		});
+		this.selectButtonEl.addEventListener("click", () => this.confirmSelectedDate());
+	}
+
+	private selectDate(date: string): void {
+		this.updateSelectedDate(date);
+		this.confirmSelectedDate();
+	}
+
+	private updateSelectedDate(date: string | null): void {
+		this.selectedDate = date;
+		if (this.dateInput && this.dateInput.value !== (date ?? "")) {
+			this.dateInput.value = date ?? "";
+		}
+		this.updateSelectButtonState();
+	}
+
+	private confirmSelectedDate(): void {
+		if (!this.selectedDate) return;
+		this.options.onSelect(this.selectedDate, this.timeInput?.value || null);
+		this.close();
+	}
+
+	private updateSelectButtonState(): void {
+		if (!this.selectButtonEl) return;
+		this.selectButtonEl.disabled = !this.selectedDate;
+	}
+
+	private canUseNaturalLanguageInput(): boolean {
+		if (this.options.naturalLanguageParser) return true;
+		return Boolean(this.options.plugin?.settings.enableNaturalLanguageInput);
+	}
+
+	private getNaturalLanguageParser(): NaturalLanguageDateParser | null {
+		if (this.options.naturalLanguageParser) return this.options.naturalLanguageParser;
+		if (!this.options.plugin?.settings.enableNaturalLanguageInput) return null;
+		return NaturalLanguageParser.fromPlugin(this.options.plugin);
+	}
+
+	private applyNaturalLanguageInput(): void {
+		const parser = this.getNaturalLanguageParser();
+		const input = this.naturalLanguageInput?.value ?? "";
+		const selection = parser
+			? parseNaturalLanguageDateTime(input, parser, this.options.dateRole)
+			: null;
+
+		if (!selection) {
+			new Notice("Could not find a date in that text.");
+			return;
+		}
+
+		this.options.onSelect(selection.date, selection.time);
+		this.close();
 	}
 }

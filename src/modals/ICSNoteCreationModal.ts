@@ -1,10 +1,10 @@
-/* eslint-disable no-console */
 import { App, Modal, Setting, Notice, TFile } from "obsidian";
 import TaskNotesPlugin from "../main";
 import { ICSEvent, NoteInfo } from "../types";
 import { format } from "date-fns";
 import { SafeAsync } from "../utils/safeAsync";
 import { TranslationKey } from "../i18n";
+import { showNotice } from "../ui/notifications";
 
 export interface ICSNoteCreationOptions {
 	icsEvent: ICSEvent;
@@ -19,7 +19,7 @@ export class ICSNoteCreationModal extends Modal {
 	private folder = "";
 	private template = "";
 	private useTemplate = false;
-	private translate: (key: TranslationKey, variables?: Record<string, any>) => string;
+	private translate: (key: TranslationKey, variables?: Record<string, unknown>) => string;
 
 	// UI elements
 	private titleInput: HTMLInputElement;
@@ -48,7 +48,7 @@ export class ICSNoteCreationModal extends Modal {
 		this.keyboardHandler = (e: KeyboardEvent) => {
 			if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 				e.preventDefault();
-				this.handleCreate();
+				void this.handleCreate();
 			}
 		};
 		this.containerEl.addEventListener("keydown", this.keyboardHandler);
@@ -124,8 +124,7 @@ export class ICSNoteCreationModal extends Modal {
 		createButton.onclick = (e) => {
 			e.preventDefault();
 			e.stopPropagation();
-			console.log("Create button clicked");
-			this.handleCreate();
+			void this.handleCreate();
 		};
 
 		const cancelButton = buttonContainer.createEl("button", {
@@ -134,12 +133,11 @@ export class ICSNoteCreationModal extends Modal {
 		cancelButton.onclick = (e) => {
 			e.preventDefault();
 			e.stopPropagation();
-			console.log("Cancel button clicked");
 			this.close();
 		};
 
 		// Focus title input
-		setTimeout(() => this.titleInput?.focus(), 100);
+		window.setTimeout(() => this.titleInput?.focus(), 100);
 	}
 
 	private createEventPreview(container: HTMLElement): void {
@@ -151,18 +149,21 @@ export class ICSNoteCreationModal extends Modal {
 
 		if (icsEvent.start) {
 			// For all-day events with date-only format (YYYY-MM-DD), append T00:00:00 to parse as local midnight
-			const startDateStr = icsEvent.allDay && /^\d{4}-\d{2}-\d{2}$/.test(icsEvent.start)
-				? icsEvent.start + 'T00:00:00'
-				: icsEvent.start;
+			const startDateStr =
+				icsEvent.allDay && /^\d{4}-\d{2}-\d{2}$/.test(icsEvent.start)
+					? icsEvent.start + "T00:00:00"
+					: icsEvent.start;
 			const startDate = new Date(startDateStr);
 			const startDiv = details.createDiv();
-			startDiv.createEl("strong", { text: this.translate("modals.icsNoteCreation.startLabel") });
+			startDiv.createEl("strong", {
+				text: this.translate("modals.icsNoteCreation.startLabel"),
+			});
 			startDiv.appendText(format(startDate, "PPPp"));
 		}
 
 		if (icsEvent.end && !icsEvent.allDay) {
 			const endDateStr = /^\d{4}-\d{2}-\d{2}$/.test(icsEvent.end)
-				? icsEvent.end + 'T00:00:00'
+				? icsEvent.end + "T00:00:00"
 				: icsEvent.end;
 			const endDate = new Date(endDateStr);
 			const endDiv = details.createDiv();
@@ -172,12 +173,16 @@ export class ICSNoteCreationModal extends Modal {
 
 		if (icsEvent.location) {
 			const locationDiv = details.createDiv();
-			locationDiv.createEl("strong", { text: this.translate("modals.icsNoteCreation.locationLabel") });
+			locationDiv.createEl("strong", {
+				text: this.translate("modals.icsNoteCreation.locationLabel"),
+			});
 			locationDiv.appendText(icsEvent.location);
 		}
 
 		const calendarDiv = details.createDiv();
-		calendarDiv.createEl("strong", { text: this.translate("modals.icsNoteCreation.calendarLabel") });
+		calendarDiv.createEl("strong", {
+			text: this.translate("modals.icsNoteCreation.calendarLabel"),
+		});
 		calendarDiv.appendText(subscriptionName);
 	}
 
@@ -202,7 +207,9 @@ export class ICSNoteCreationModal extends Modal {
 				.addText((text) => {
 					this.templateInput = text.inputEl;
 					text.setValue(this.template)
-						.setPlaceholder(this.translate("modals.icsNoteCreation.templatePathPlaceholder"))
+						.setPlaceholder(
+							this.translate("modals.icsNoteCreation.templatePathPlaceholder")
+						)
 						.onChange((value) => {
 							this.template = value;
 							this.updatePreview();
@@ -254,7 +261,7 @@ export class ICSNoteCreationModal extends Modal {
 
 		// Show available template variables
 		const variablesDiv = this.previewContainer.createDiv("template-variables");
-		variablesDiv.createEl("h5", { text: "Available Template Variables" });
+		variablesDiv.createEl("h5", { text: "Available template variables" });
 
 		const variables = [
 			"{{title}}",
@@ -282,9 +289,10 @@ export class ICSNoteCreationModal extends Modal {
 	private generateDefaultTitle(): string {
 		const { icsEvent } = this.options;
 		// For all-day events with date-only format (YYYY-MM-DD), append T00:00:00 to parse as local midnight
-		const startDateStr = icsEvent.allDay && /^\d{4}-\d{2}-\d{2}$/.test(icsEvent.start)
-			? icsEvent.start + 'T00:00:00'
-			: icsEvent.start;
+		const startDateStr =
+			icsEvent.allDay && /^\d{4}-\d{2}-\d{2}$/.test(icsEvent.start)
+				? icsEvent.start + "T00:00:00"
+				: icsEvent.start;
 		const startDate = new Date(startDateStr);
 		return `${icsEvent.title} - ${format(startDate, "PPP")}`;
 	}
@@ -321,6 +329,7 @@ export class ICSNoteCreationModal extends Modal {
 			],
 			{
 				errorMessage: "Failed to create note from ICS event",
+				noticeHandler: showNotice,
 			}
 		);
 	}
