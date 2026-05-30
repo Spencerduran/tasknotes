@@ -1,3 +1,17 @@
+> **Fork note:** This branch (`feat/collapse-subtasks`) tracks [upstream PR #1792](https://github.com/callumalpass/tasknotes/pull/1792), which adds a "Collapse subtasks into parent" toggle that hides subtasks from top-level Bases views when their parent is also in the result set. Desktop only; mobile uses the community store build. When the PR merges, switch back to `main`.
+>
+> **To update after an upstream release:**
+> ```
+> git fetch upstream
+> git checkout feat/collapse-subtasks
+> git merge upstream/main
+> # resolve any conflicts, then:
+> npm run build
+> cp main.js styles.css manifest.json ~/vaults/mind_forge/.obsidian/plugins/tasknotes/
+> ```
+>
+> **To enable:** Open Configure View in any TaskList or Kanban view and toggle "Collapse subtasks into parent", or add `collapseSubtasks: true` to the view's options in the `.base` file.
+
 # <img src="tasknotes-gradient.svg" width="32" height="32" style="vertical-align: middle;"> TaskNotes for Obsidian
 
 A task management plugin where each task is a separate Markdown note, and all views are powered by [Obsidian Bases](https://help.obsidian.md/bases).
